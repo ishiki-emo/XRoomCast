@@ -84,7 +84,9 @@ Windowsなら `セットアップ.bat` をダブルクリックするだけの
 
 | | 内容 |
 |---|---|
-| [docs/配信者ガイド.md](./docs/配信者ガイド.md) | **配信したい人はここから。** 準備・配信のしかた・お金の話をやさしく |
+| [docs/管理者ガイド.md](./docs/管理者ガイド.md) | **運営する人はここから。** 配信環境の用意・管理画面・ルームとURLの渡し方・お金の話 |
+| [docs/配信者ガイド.md](./docs/配信者ガイド.md) | **配信したい人はここから。** Webカメラ・VRゴーグル・PCVR・VMC(VSeeFace等)の配信のしかた |
+| [docs/視聴者ガイド.md](./docs/視聴者ガイド.md) | **見る人向け。** PC・スマホ(AR)・VRゴーグルでの見かた |
 | [SETUP.md](./SETUP.md) | 開発者向けの構築手順。ローカル・公開・配信・トラブル対応 |
 | [docs/アーキテクチャ.md](./docs/アーキテクチャ.md) | 全体像を掴むための1枚(構成図・データの流れ・逆引き) |
 | [docs/実装メモ.md](./docs/実装メモ.md) | 実装の詳細と、そうしている理由 |
@@ -97,7 +99,7 @@ Windowsなら `セットアップ.bat` をダブルクリックするだけの
 | PC / Android | 視聴・AR ともに対応しています |
 | iPhone / iPad | 視聴は対応。ARは [EyeJack X](https://play.eyejack.xyz/) 経由で表示できます |
 | Quest / PICO 等のHMD | 視聴・AR/VR・**HMD単体での配信**に対応しています |
-| 配信側(VMC) | VSeeFace, VMagicMirror など。Node.js 22以降が必要です |
+| 配信側(VMC) | VSeeFace, VMagicMirror など。配布の中継アプリなら Node.js は不要です(Windows) |
 
 ## ライセンス
 
