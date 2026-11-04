@@ -57,6 +57,11 @@ const ELBOW_REST_DIR = new THREE.Vector3(0.15, -0.6, -0.35).normalize();
 const ELBOW_MAX_UP = 0.3;
 /** 肩からポールまでの距離(m、等身大) */
 const ELBOW_POLE_DISTANCE = 0.7;
+/**
+ * 肘の向きを毎フレーム新しい向きへ寄せる割合。手首の細かなブレで肘が跳ねないよう均す
+ * (小さいほど滑らかで、遅れて付いてくる)
+ */
+const ELBOW_SMOOTHING = 0.2;
 
 const _headWorld = new THREE.Vector3();
 const _headTarget = new THREE.Vector3();
@@ -88,6 +93,8 @@ const _armBodyQuat = new THREE.Quaternion();
 const _armBodyQuatInv = new THREE.Quaternion();
 const _wireHandQuat = new THREE.Quaternion();
 const _elbowHand = new THREE.Vector3();
+const _elbowRest = new THREE.Vector3();
+const _reach = new THREE.Vector3();
 
 /** -π..π に収める */
 function wrapAngle(angle: number): number {
@@ -153,6 +160,11 @@ export class PoseApplier {
   /** レストの両足の真ん中(フレームローカル) */
   private readonly restFeetCenter = new THREE.Vector3();
   private readonly touchedExpressions = new Set<string>();
+  /** 均した肘の向き(体の系、単位ベクトル) */
+  private readonly elbowDirs: Record<Side, THREE.Vector3> = {
+    left: ELBOW_REST_DIR.clone(),
+    right: ELBOW_REST_DIR.clone().setX(-ELBOW_REST_DIR.x),
+  };
 
   /**
    * @param frame 配置フレーム(AR設置・卓上スケール用)。ワイヤ座標はこの
@@ -257,7 +269,9 @@ export class PoseApplier {
       _wireHandQuat.fromArray(node.rotation);
       _handQuat.copy(_wireHandQuat).premultiply(_frameQuat).multiply(this.rootQuat);
       chain.upper.getWorldPosition(_pole);
-      _poleOffset.copy(this.elbowDirection(side, _wireHandQuat));
+      // 肩→手首の向き(体の系)。肘の向きはこれに直交する成分だけが効く
+      _reach.copy(_handTarget).sub(_pole).applyQuaternion(_frameQuatInv).applyQuaternion(_armBodyQuatInv);
+      _poleOffset.copy(this.elbowDirection(side, _wireHandQuat, _reach));
       _poleOffset.applyQuaternion(_frameQuat).multiplyScalar(ELBOW_POLE_DISTANCE * scale);
       _pole.add(_poleOffset);
       solveTwoBoneIK(chain, _handTarget, _handQuat, _pole, FOREARM_TWIST_SHARE);
@@ -266,19 +280,35 @@ export class PoseApplier {
 
   /**
    * 肘を向ける方向(ワイヤ座標、単位ベクトル)。Tポーズの手は親指が+Z なので、小指側は -Z を手の回転で回した向き。
-   * 体の中へ向く成分は捨て(肘が胴にめり込む)、上へは ELBOW_MAX_UP までにする
+   * 体の中へ向く成分は捨て(肘が胴にめり込む)、上へは ELBOW_MAX_UP までにする。
+   *
+   * 2ボーンIKは肩→手首の線に直交する成分で肘の向きを決めるので、手の向きもその成分だけを、長さを保ったまま混ぜる。
+   * 腕を下ろして自然に持つと小指側は真下=肩→手首の線とほぼ重なり、直交成分が小さく向きが定まらない。
+   * 正規化してしまうとわずかなブレで肘が左右へ跳ねるが、長さのまま混ぜればそのときは既定の向きが勝つ
+   * @param reach 肩→手首の向き(体の系、長さは問わない)
    */
-  private elbowDirection(side: Side, wireHandQuat: THREE.Quaternion): THREE.Vector3 {
+  private elbowDirection(side: Side, wireHandQuat: THREE.Quaternion, reach: THREE.Vector3): THREE.Vector3 {
     const outward = side === 'left' ? 1 : -1;
+    const reachLenSq = reach.lengthSq();
+    if (reachLenSq > 1e-10) reach.divideScalar(Math.sqrt(reachLenSq));
+    const perpendicular = (v: THREE.Vector3) =>
+      reachLenSq > 1e-10 ? v.addScaledVector(reach, -v.dot(reach)) : v;
+
     // 小指側の向きを体の系へ
     _elbowHand.set(0, 0, -1).applyQuaternion(wireHandQuat).applyQuaternion(_armBodyQuatInv);
     if (_elbowHand.x * outward < 0) _elbowHand.x = 0;
     _elbowHand.y = Math.min(_elbowHand.y, ELBOW_MAX_UP);
-    _b.copy(ELBOW_REST_DIR);
-    _b.x *= outward;
-    _b.multiplyScalar(1 - ELBOW_HAND_WEIGHT).addScaledVector(_elbowHand, ELBOW_HAND_WEIGHT);
-    if (_b.lengthSq() < 1e-8) _b.copy(ELBOW_REST_DIR).setX(ELBOW_REST_DIR.x * outward);
-    return _b.normalize().applyQuaternion(_armBodyQuat);
+    perpendicular(_elbowHand);
+
+    _elbowRest.copy(ELBOW_REST_DIR);
+    _elbowRest.x *= outward;
+    perpendicular(_elbowRest);
+    if (_elbowRest.lengthSq() > 1e-6) _elbowRest.normalize();
+
+    _b.copy(_elbowRest).multiplyScalar(1 - ELBOW_HAND_WEIGHT).addScaledVector(_elbowHand, ELBOW_HAND_WEIGHT);
+    const smoothed = this.elbowDirs[side];
+    if (_b.lengthSq() > 1e-8) smoothed.lerp(_b.normalize(), ELBOW_SMOOTHING).normalize();
+    return _b.copy(smoothed).applyQuaternion(_armBodyQuat);
   }
 
   /**
