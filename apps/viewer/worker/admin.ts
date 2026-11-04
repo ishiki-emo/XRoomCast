@@ -7,6 +7,8 @@
  * - ルームの開設・閉鎖と、視聴URL・配信者URLの発行(rooms.ts の台帳)
  * - ルームの一覧(配信者・視聴者の数、設定、使っているアバター・ステージ)
  * - ルームにアップロードされたVRM・ステージモデルの一覧と削除
+ * - 既定のアバター(ルームでアバターを選ぶ前に配るVRM)のアップロードと切り替え。
+ *   **デプロイし直さずに変えられる**(vrmFiles.ts)
  *
  * 一覧には台帳 `room:<ルーム>`(KV)に加えて、配信者の登録の写し `publisher:<ルーム>`(KV)と
  * R2 の `rooms/<ルーム>/` 接頭辞にあるルームも出す(台帳を入れる前から使われていて、
@@ -22,11 +24,22 @@ import {
   openRoom,
   readRoom,
 } from './rooms';
+import {
+  DEFAULT_AVATAR_PREFIX,
+  MAX_VRM_BYTES,
+  chosenDefaultVrmKey,
+  defaultVrmKey,
+  isDefaultAvatarKey,
+  sanitizeVrmName,
+  setDefaultVrmKey,
+} from './vrmFiles';
 
 export interface AdminEnv extends AuthEnv {
   VRM_BUCKET: R2Bucket;
   SFU_STATE: KVNamespace;
   PRESENCE: DurableObjectNamespace;
+  /** セットアップで決めた既定VRM(管理画面で選び直していなければこれを使う) */
+  DEFAULT_VRM_KEY?: string;
 }
 
 /** コメント機能を許可しているか(KV)。'1' のときだけ許可 */
@@ -233,6 +246,106 @@ export async function handleAdminApi(request: Request, env: AdminEnv, url: URL):
     await presence(env, room).fetch(
       `https://presence.internal/forget-file?room=${encodeURIComponent(room)}`,
       { method: 'POST', body: JSON.stringify({ key }) },
+    );
+    return json(200, { ok: true });
+  }
+
+  // 既定のアバター: いま使っているものと、選べるもの(管理画面で上げたもの+セットアップのもの)
+  if (request.method === 'GET' && url.pathname === '/api/admin/default-avatar') {
+    const items: { key: string; name: string; size: number; uploaded: number; setup?: true }[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await env.VRM_BUCKET.list({ prefix: DEFAULT_AVATAR_PREFIX, cursor });
+      for (const object of page.objects) {
+        if (!isDefaultAvatarKey(object.key)) continue;
+        items.push({
+          key: object.key,
+          name: object.key.slice(DEFAULT_AVATAR_PREFIX.length),
+          size: object.size,
+          uploaded: object.uploaded.getTime(),
+        });
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    // セットアップで入れたもの(R2のトップレベル)も選び直せるよう並べる
+    const setupKey = env.DEFAULT_VRM_KEY;
+    const setupObject = setupKey ? await env.VRM_BUCKET.head(setupKey) : null;
+    if (setupKey && setupObject) {
+      items.unshift({
+        key: setupKey,
+        name: setupKey,
+        size: setupObject.size,
+        uploaded: setupObject.uploaded.getTime(),
+        setup: true,
+      });
+    }
+    return json(200, {
+      current: await defaultVrmKey(env),
+      // 管理画面で選んでいるか(false ならセットアップで決めたものを使っている)
+      chosen: (await chosenDefaultVrmKey(env)) !== null,
+      items,
+    });
+  }
+
+  // 既定のアバターのアップロード(ボディがVRM本体)。use=1 ならそのまま既定にする
+  if (request.method === 'POST' && url.pathname === '/api/admin/default-avatar/upload') {
+    const name = sanitizeVrmName(url.searchParams.get('name') ?? '');
+    if (!name) return json(400, { error: 'ファイル名が不正です(.vrm・100文字以内)' });
+    // R2へストリームで渡すには長さが確定している必要がある
+    const declared = Number(request.headers.get('Content-Length') ?? '');
+    if (!Number.isFinite(declared) || declared <= 0) {
+      return json(411, { error: 'Content-Lengthが必要です' });
+    }
+    if (declared > MAX_VRM_BYTES) {
+      const limit = Math.floor(MAX_VRM_BYTES / 1024 / 1024);
+      return json(413, { error: `ファイルが大きすぎます(上限 ${limit}MB)` });
+    }
+    if (!request.body) return json(400, { error: 'ボディがありません' });
+    const key = `${DEFAULT_AVATAR_PREFIX}${name}`;
+    await env.VRM_BUCKET.put(key, request.body);
+    if (url.searchParams.get('use') === '1') await setDefaultVrmKey(env, key);
+    return json(200, { ok: true, key, name, size: declared });
+  }
+
+  // 既定のアバターの切り替え。key: null でセットアップで決めたものへ戻す
+  if (request.method === 'POST' && url.pathname === '/api/admin/default-avatar/use') {
+    const body = (await request.json()) as { key?: unknown };
+    if (body.key === null) {
+      await setDefaultVrmKey(env, null);
+      return json(200, { ok: true, current: await defaultVrmKey(env) });
+    }
+    const key = typeof body.key === 'string' ? body.key : '';
+    // 管理画面で上げたものか、セットアップで決めたものだけを選べる(任意のR2キーは指させない)
+    if (!isDefaultAvatarKey(key) && key !== env.DEFAULT_VRM_KEY) {
+      return json(400, { error: 'このキーは既定のアバターにできません' });
+    }
+    if (!(await env.VRM_BUCKET.head(key))) return json(404, { error: 'R2にそのVRMがありません' });
+    // セットアップのものを選んだときは、記録を消して元の状態へ戻す
+    await setDefaultVrmKey(env, key === env.DEFAULT_VRM_KEY ? null : key);
+    return json(200, { ok: true, current: key });
+  }
+
+  // 既定のアバターの削除(管理画面で上げたものだけ。いま使っているものは消させない)
+  if (request.method === 'POST' && url.pathname === '/api/admin/default-avatar/delete') {
+    const body = (await request.json()) as { key?: unknown };
+    const key = typeof body.key === 'string' ? body.key : '';
+    if (!isDefaultAvatarKey(key)) return json(400, { error: 'このキーは削除できません' });
+    if (key === (await defaultVrmKey(env))) {
+      return json(409, { error: 'いま既定にしているアバターは削除できません。先に別のものを既定にしてください' });
+    }
+    await env.VRM_BUCKET.delete(key);
+    // 前に既定だったころに席のアバターとして選ばれていれば、どのルームでも外す
+    // (消したファイルを指したままだと、視聴者の読み込みが404で失敗し続ける)
+    const rooms = await knownRooms(env);
+    await Promise.all(
+      rooms.map((room) =>
+        presence(env, room)
+          .fetch(`https://presence.internal/forget-file?room=${encodeURIComponent(room)}`, {
+            method: 'POST',
+            body: JSON.stringify({ key }),
+          })
+          .catch(() => undefined),
+      ),
     );
     return json(200, { ok: true });
   }

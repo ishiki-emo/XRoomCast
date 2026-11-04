@@ -178,6 +178,16 @@
         color: #8fa;
         font-size: 12px;
       }
+      .files .setup {
+        color: #9cf;
+        font-size: 12px;
+      }
+      #d-file {
+        flex: 1 1 18em;
+        min-width: 0;
+        font-size: 13px;
+        color: #ccc;
+      }
       .empty {
         color: #777;
         font-size: 13px;
@@ -285,6 +295,22 @@
         電気通信事業の届出などの手当てをしていない場合は、許可しないでください<br />
         ・許可しても、各ルームで配信者が「受け付ける」にしない限りコメントは出ません<br />
         ・許可しないに戻すと、接続中の視聴者の画面からもコメント欄が消えます
+      </details>
+
+      <h2>🧍 既定のアバター</h2>
+      <div class="policy" id="d-current">-</div>
+      <div class="row">
+        <input id="d-file" type="file" accept=".vrm" />
+        <button id="d-upload" class="primary" disabled>アップロードして既定にする</button>
+      </div>
+      <ul class="files" id="d-list"></ul>
+      <details class="note">
+        <summary>ⓘ 既定のアバターについて</summary>
+        ・視聴URLを開いた人に、<strong>配信者がアバターを選ぶ前から表示されるアバター</strong>です。配信者コンソールの「既定のアバター」もこれになります<br />
+        ・<strong>デプロイし直さずに切り替わります。</strong>新しく開いた人から順に反映されます(行き渡るまで1分ほどかかることがあります)<br />
+        ・配信者がルームで別のアバターを選んでいれば、そちらが優先されます<br />
+        ・「セットアップ」の印があるものは、セットアップのウィザードで入れたアバターです。いつでもこれに戻せます<br />
+        ・<strong>モデルの利用条件を確かめてから入れてください。</strong>視聴者全員に配られます(上限 80MB。軽いほどスマホやQuestで安定します)
       </details>
 
       <h2>📡 ルーム</h2>
