@@ -728,10 +728,12 @@ audioButton.addEventListener('click', () => setAudioMuted(!audioMuted));
 setAudioMuted(true);
 
 // 「ARで見る」を押した時点で音声もONにする(ARの中から2D画面のボタンは押せないため)。
-// AR中のトリガー/ピンチでも、止まっていれば再開を試みる
-arController.onUserGesture = () => {
-  if (audioMuted) setAudioMuted(false);
-  else void spatialAudio.resume();
+// 音声を自動でONにするのはここだけ。以降のON/OFFはパネル・画面のトグルだけで変える
+arController.onEnterGesture = () => setAudioMuted(false);
+// AR中のトリガー/ピンチ: ONのまま AudioContext が止まっていたら起こし直すだけ。
+// パネルの「OFF」を押したトリガーの select もここへ来るので、ミュートは解除しない
+arController.onXrGesture = () => {
+  if (!audioMuted) void spatialAudio.resume();
 };
 
 function setSpatialAudio(on: boolean): void {
