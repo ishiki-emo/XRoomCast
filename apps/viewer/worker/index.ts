@@ -87,10 +87,15 @@ function sanitizeStageName(raw: string): string | null {
   return /\.(glb|gltf)$/i.test(original) ? original : null;
 }
 
-/** R2キーを /vrm/ 配信URLに変換する(パス区切りは保ったままエンコード) */
-function vrmUrlFor(key: string, token: string): string {
+/**
+ * R2キーを /vrm/ 配信URLに変換する(パス区切りは保ったままエンコード)。
+ * version(R2のetag)を付けると、そのURLは中身が変わらない前提で長くキャッシュできる。
+ * 同じ名前で上書き・既定のアバターの差し替えをしても etag が変わるのでURLも変わり、古いものは使われない
+ */
+function vrmUrlFor(key: string, token: string, version?: string): string {
   const path = key.split('/').map(encodeURIComponent).join('/');
-  return `/vrm/${path}?k=${encodeURIComponent(token)}`;
+  const v = version ? `&v=${encodeURIComponent(version)}` : '';
+  return `/vrm/${path}?k=${encodeURIComponent(token)}${v}`;
 }
 
 /** 短縮URLの解決に渡すルーム名の規則(auth.tsは文字種を知らない) */
@@ -701,14 +706,15 @@ async function handleAvatarApi(request: Request, env: Env, url: URL): Promise<Re
     (localName !== null && sanitizeVrmName(localName) === localName) ||
     (sharedDefault !== null && key === sharedDefault);
   if (!allowed) return json(400, { error: 'このルームでは使えないキーです' });
-  if (!(await env.VRM_BUCKET.head(key))) {
+  const head = await env.VRM_BUCKET.head(key);
+  if (!head) {
     return json(404, { error: 'R2にそのVRMがありません' });
   }
 
   const record: AvatarRecord = {
     key,
     name: key.slice(key.lastIndexOf('/') + 1),
-    url: vrmUrlFor(key, env.VRM_TOKEN),
+    url: vrmUrlFor(key, env.VRM_TOKEN, head.etag),
     ts: Date.now(),
   };
   const stub = env.PRESENCE.get(env.PRESENCE.idFromName(room));
@@ -820,12 +826,13 @@ async function handleStageApi(request: Request, env: Env, url: URL): Promise<Res
     if (localName === null || sanitizeStageName(localName) !== localName) {
       return json(400, { error: 'このルームでは使えないキーです' });
     }
-    if (!(await env.VRM_BUCKET.head(key))) {
+    const head = await env.VRM_BUCKET.head(key);
+    if (!head) {
       return json(404, { error: 'R2にそのモデルがありません' });
     }
     record.key = key;
     record.name = localName;
-    record.url = vrmUrlFor(key, env.VRM_TOKEN);
+    record.url = vrmUrlFor(key, env.VRM_TOKEN, head.etag);
   }
 
   const result = await stub.fetch('https://presence.internal/stage', {
@@ -1733,7 +1740,10 @@ export default {
         return roomClosedPage();
       }
       const vrmKey = (await defaultVrmKey(env)) ?? 'avatar.vrm';
-      const vrmParam = encodeURIComponent(vrmUrlFor(vrmKey, env.VRM_TOKEN ?? ''));
+      const vrmHead = await env.VRM_BUCKET.head(vrmKey);
+      const vrmParam = encodeURIComponent(
+        vrmUrlFor(vrmKey, env.VRM_TOKEN ?? '', vrmHead?.etag),
+      );
       const roomParam = encodeURIComponent(resolved.room);
       // 視聴トークンをビューアへ引き継ぐ(REQUIRE_VIEWER_TOKEN時にAPIの認可で使う)。
       // 既定では検証されないので、従来の視聴URLとの互換は保たれる
@@ -1810,17 +1820,28 @@ export default {
         return new Response('forbidden', { status: 403 });
       }
       const key = decodeURIComponent(url.pathname.slice('/vrm/'.length));
-      const object = await env.VRM_BUCKET.get(key);
+      // 会場Wi-Fiで全員が同時に読み込むので、端末のブラウザにキャッシュさせる。
+      // URLに付けた v(etag) が今の中身と一致するときだけ長期キャッシュ(immutable)。
+      // v が無い・古いURLは毎回 ETag で確かめる(変わっていなければ304で本体を送らない)。
+      // トークン付きURLなので共有キャッシュには載せない(private)
+      const object = await env.VRM_BUCKET.get(key, { onlyIf: request.headers });
       if (!object) {
         return new Response('not found', { status: 404 });
       }
-      return new Response(object.body, {
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': String(object.size),
-          'Cache-Control': 'private, no-store',
-        },
+      const versioned = url.searchParams.get('v') === object.etag;
+      const headers = new Headers({
+        'Content-Type': 'application/octet-stream',
+        ETag: object.httpEtag,
+        'Cache-Control': versioned
+          ? 'private, max-age=31536000, immutable'
+          : 'private, no-cache',
       });
+      if (!('body' in object)) {
+        // If-None-Match が一致した(条件に合わず本体を返さなかった)
+        return new Response(null, { status: 304, headers });
+      }
+      headers.set('Content-Length', String(object.size));
+      return new Response(object.body, { headers });
     }
 
     return env.ASSETS.fetch(request);
