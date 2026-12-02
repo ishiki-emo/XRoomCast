@@ -171,6 +171,9 @@ export class SpatialAudio {
     void source.sink.play().catch(() => {});
     source.positional.setMediaStreamSource(stream);
     source.hasTrack = true;
+    // 音声ONにした後でトラックが届いた(ARへ入ってからマイクが入った等)。
+    // 一度操作があればブラウザは再開を許すので、止まっていれば起こしておく
+    if (!this.muted) void this.resume();
     // リップシンクは飾りなので、解析の接続に失敗しても再生は続ける
     try {
       this.attachAnalyser(source);
@@ -225,13 +228,23 @@ export class SpatialAudio {
     this.sources.delete(slot);
   }
 
-  /** ブラウザの自動再生制限のため、ユーザー操作の中から呼ぶ */
+  /**
+   * ブラウザの自動再生制限のため、ユーザー操作の中から呼ぶ。
+   * `context.resume()` は**最初のawaitより前に**呼ぶ(操作の処理中であることが条件のため)。
+   * XRへ入ると止まる('suspended'/'interrupted')端末があるので、running 以外なら再開を試みる
+   */
   async resume(): Promise<void> {
     const context = this.listener.context;
-    if (context.state === 'suspended') await context.resume();
+    const pending = context.state !== 'running' ? context.resume() : null;
     for (const source of this.sources.values()) {
       void source.sink.play().catch(() => {});
     }
+    if (pending) await pending.catch(() => {});
+  }
+
+  /** 音声ONのまま止まっていないか(表示の確認・デバッグ用) */
+  get contextState(): string {
+    return this.listener.context.state;
   }
 
   setMuted(muted: boolean): void {

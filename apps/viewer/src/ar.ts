@@ -110,6 +110,12 @@ export class ArController {
    * true(スマホ)なら画面固定のUIを、false(HMD)なら空間パネルを使う
    */
   onOverlayModeChange: ((domOverlayActive: boolean) => void) | null = null;
+  /**
+   * ユーザー操作の瞬間に呼ばれる(ARボタンのタップ、AR中のトリガー/ピンチ)。
+   * AudioContext の再開のように「操作の中でしか許されない」処理に使う。
+   * ARボタンでは requestSession を待つ前(=タップの処理中)に同期で呼ぶ
+   */
+  onUserGesture: (() => void) | null = null;
 
   private session: XRSession | null = null;
   private hitTestSource: XRHitTestSource | null = null;
@@ -269,6 +275,8 @@ export class ArController {
 
   private async start(): Promise<void> {
     if (this.session) return;
+    // await より前に呼ぶ(タップの処理中でないと音声の再開が許されない)
+    this.onUserGesture?.();
     try {
       // 注意: depth-sensing は既定では Quest でだけ要求する。Chrome(ARCore)では許可されると
       // three.js が自動で深度オクルージョン処理を始め、深度データが流れ始める
@@ -296,6 +304,10 @@ export class ArController {
       } as XRSessionInit);
       this.probePending = true;
       this.session = session;
+      // XRのselect/squeezeはユーザー操作として扱われる。AR中に音声が止まっていても
+      // トリガーやピンチのたびに再開を試みられるようにする
+      session.addEventListener('select', () => this.onUserGesture?.());
+      session.addEventListener('squeeze', () => this.onUserGesture?.());
       this.lighting.start(session);
       // three.js の深度処理を避けるため、setSession より前に呼ぶ(depthOcclusion.ts)
       this.depth.start(session);
