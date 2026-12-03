@@ -57,6 +57,7 @@ export function setupRoomSettings(options: {
   const chatButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-chat]')];
   const stoppedButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-stopped]')];
   const peerButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-peermode]')];
+  const voiceButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-voice]')];
 
   let current: RoomSettings | null = null;
   let watchUrlShown: string | null = null;
@@ -159,7 +160,8 @@ export function setupRoomSettings(options: {
     const access = settings.access === 'invite' ? '招待された人だけ' : '誰でも視聴できます';
     const capacity = settings.capacity === null ? '人数無制限' : `上限 ${settings.capacity} 人`;
     const chat = settings.chat ? 'コメントあり' : 'コメントなし';
-    return `${access} / ${capacity} / ${chat}`;
+    const voice = settings.voice === 'all' ? '視聴者の声あり' : '視聴者の声なし';
+    return `${access} / ${capacity} / ${chat} / ${voice}`;
   }
 
   function render(settings: RoomSettings): void {
@@ -178,6 +180,11 @@ export function setupRoomSettings(options: {
     }
     for (const button of stoppedButtons) {
       button.classList.toggle('on', (button.dataset.stopped === 'on') === settings.stopped);
+    }
+    for (const button of voiceButtons) {
+      button.classList.toggle('on', button.dataset.voice === settings.voice);
+      // 古いサーバー(声の設定を持たない)では押しても効かない
+      button.disabled = settings.voice === undefined;
     }
     // 入力中の値を上書きしないよう、フォーカスが無いときだけ反映する
     if (document.activeElement !== capacityInput) {
@@ -213,6 +220,11 @@ export function setupRoomSettings(options: {
   }
   for (const button of stoppedButtons) {
     button.addEventListener('click', () => void patch({ stopped: button.dataset.stopped === 'on' }));
+  }
+  for (const button of voiceButtons) {
+    button.addEventListener('click', () => {
+      void patch({ voice: button.dataset.voice === 'off' ? 'off' : 'all' });
+    });
   }
   for (const button of peerButtons) {
     button.addEventListener('click', () => {

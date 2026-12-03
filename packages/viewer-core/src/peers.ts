@@ -38,6 +38,17 @@ function colorFor(id: string): THREE.Color {
   return new THREE.Color().setHSL((hash % 360) / 360, 0.55, 0.62);
 }
 
+/**
+ * 気配の色をCSSの色で返す。画面の一覧(配信者コンソールの「視聴者の声」など)で
+ * 「空間のどの気配がその人か」を色で突き合わせられるようにする
+ */
+export function peerColorCss(id: string): string {
+  return `#${colorFor(id).getHexString()}`;
+}
+
+/** 話している印(頭の上の光る輪)の高さ */
+const TALK_MARK_HEIGHT = 0.17;
+
 function bodyMaterial(color: THREE.Color): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({
     color,
@@ -141,6 +152,8 @@ class Peer {
   private readonly head = new SmoothNode();
   private readonly hands: SmoothNode[] = [];
   private device: PeerDevice;
+  /** 話している印。頭の形は端末が変わると作り直すので、頭とは別に持って追従させる */
+  private readonly talkMark: THREE.Mesh;
   lastSeen = 0;
 
   constructor(
@@ -151,6 +164,12 @@ class Peer {
     const color = colorFor(id);
     this.head.object.add(buildHead(device, color));
     this.group.add(this.head.object);
+    this.talkMark = new THREE.Mesh(
+      new THREE.TorusGeometry(0.06, 0.012, 8, 32).rotateX(Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x7dffa8, transparent: true, opacity: 0.95 }),
+    );
+    this.talkMark.visible = false;
+    this.group.add(this.talkMark);
 
     for (let i = 0; i < 2; i += 1) {
       const hand = new SmoothNode();
@@ -177,9 +196,20 @@ class Peer {
     else this.hands[1]!.object.visible = false;
   }
 
+  setTalking(on: boolean): void {
+    this.talkMark.visible = on;
+  }
+
   update(): void {
     this.head.update();
     for (const hand of this.hands) hand.update();
+    if (this.talkMark.visible) {
+      this.talkMark.position.copy(this.head.object.position);
+      this.talkMark.position.y += TALK_MARK_HEIGHT;
+      // ゆっくり脈打たせて、遠くからでも「いま話している」と分かるようにする
+      const pulse = 1 + 0.18 * Math.sin(performance.now() / 120);
+      this.talkMark.scale.setScalar(pulse);
+    }
   }
 
   dispose(): void {
@@ -196,6 +226,8 @@ class Peer {
 
 export class PeerPresence {
   private readonly peers = new Map<string, Peer>();
+  /** 話している視聴者。気配がまだ届いていない人の分も覚えておき、現れたときに付ける */
+  private readonly talking = new Set<string>();
   private enabled = true;
 
   /** @param frame アバターの配置フレーム。位置はこのローカル座標で受け取る */
@@ -219,13 +251,22 @@ export class PeerPresence {
     let peer = this.peers.get(id);
     if (!peer) {
       peer = new Peer(id, state.device ?? 'desktop');
+      peer.setTalking(this.talking.has(id));
       this.peers.set(id, peer);
       this.frame.add(peer.group);
     }
     peer.apply(state, performance.now());
   }
 
+  /** 視聴者が話しているか(配信者側で、声の主の気配に印を付ける) */
+  setTalking(id: string, on: boolean): void {
+    if (on) this.talking.add(id);
+    else this.talking.delete(id);
+    this.peers.get(id)?.setTalking(on);
+  }
+
   remove(id: string): void {
+    this.talking.delete(id);
     const peer = this.peers.get(id);
     if (!peer) return;
     peer.dispose();

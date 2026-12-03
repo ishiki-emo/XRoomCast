@@ -666,6 +666,59 @@
           transition: none !important;
         }
       }
+      /* 視聴者の声。話している人は光らせ、色は空間の気配と揃える */
+      #vv-status {
+        white-space: pre-line;
+        padding: 10px 16px;
+        border-radius: 20px;
+        background: var(--soft);
+        border: 2px solid var(--line);
+        font-size: 14px;
+        font-weight: 700;
+      }
+      #vv-status.live {
+        border-color: color-mix(in srgb, var(--mint) 60%, transparent);
+        background: color-mix(in srgb, var(--mint) 14%, var(--card));
+      }
+      #vv-list {
+        list-style: none;
+        margin: 10px 0 0;
+        padding: 0;
+        max-height: 240px;
+        overflow-y: auto;
+      }
+      #vv-list li {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        padding: 6px 12px;
+        border: 2px solid var(--line);
+        border-radius: 14px;
+        background: var(--card);
+        margin-bottom: 6px;
+        font-size: 13px;
+      }
+      #vv-list li.talking {
+        border-color: color-mix(in srgb, var(--mint) 70%, transparent);
+        background: color-mix(in srgb, var(--mint) 12%, var(--card));
+      }
+      #vv-list li.muted .vv-name {
+        text-decoration: line-through;
+        opacity: 0.6;
+      }
+      #vv-list .vv-swatch {
+        flex: none;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+      }
+      #vv-list .vv-name {
+        font-weight: 700;
+      }
+      #vv-list .vv-state {
+        flex: 1 1 auto;
+        color: var(--muted);
+      }
     </style>
   </head>
   <body>
@@ -706,6 +759,24 @@
             ・<strong>退室する</strong>は自分(配信者名)の席を空けます(マイクも停止。
             席1以降はアバターも片付きます)。<strong>ブリッジが動いたままだと数分で席を
             取り直す</strong>ので、ブリッジ利用時は先にブリッジを止めてください
+          </details>
+
+          <h2>🎙 視聴者の声</h2>
+          <div id="vv-status">まだ誰も話していません</div>
+          <div class="row">
+            <button id="vv-mute-all" class="small">🔊 視聴者の声を全部ミュート</button>
+          </div>
+          <ul id="vv-list"></ul>
+          <!-- 視聴者の声を鳴らす要素の置き場(画面には出さない) -->
+          <div id="vv-sink" hidden></div>
+          <details class="note">
+            <summary>ⓘ 視聴者の声について(ヘッドホン推奨)</summary>
+            ・視聴者が「🎙 押して話す」を押している間だけ、その人の声がここで鳴ります。<strong>届くのは配信者(このページ)だけ</strong>で、ほかの視聴者には流れません<br />
+            ・<strong>ヘッドホンを使ってください。</strong>スピーカーで鳴らすと、視聴者の声が配信者のマイクに回り込んで全員へ流れることがあります(エコー除去は効かせていますが、会場のスピーカーの音までは消せません)<br />
+            ・話している人はプレビュー(VRの中でも)の気配の頭の上に緑の輪が出ます。一覧の色は気配の色と同じです<br />
+            ・「全部ミュート」はこのブラウザに覚えます。一人ずつのミュートは、その人が退室するまで有効です<br />
+            ・配信者コンソールを複数開いていると(PCとQuestなど)、どちらでも鳴ります。使わない方は全部ミュートにしてください<br />
+            ・受け付け自体を止めるときは「⚙️ ルーム設定」の「視聴者の声」を「止める」にしてください(視聴者の画面から話すボタンが消えます)
           </details>
 
           <h2>👀 プレビューと視聴者</h2>
@@ -974,6 +1045,11 @@
               <input id="s-capacity" type="number" min="1" max="10000" placeholder="無制限" style="width: 7em" />
               <button class="small" id="s-capacity-apply">適用</button>
               <button class="small" id="s-capacity-clear">無制限に戻す</button>
+            </div>
+            <div class="row">
+              <span class="ar-label">視聴者の声を</span>
+              <button class="small" data-voice="all">受け付ける</button>
+              <button class="small" data-voice="off">止める</button>
             </div>
             <div class="row">
               <span class="ar-label">視聴者の位置を</span>

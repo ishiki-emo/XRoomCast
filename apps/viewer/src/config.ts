@@ -64,8 +64,11 @@ export interface RoomSettings {
   stopped: boolean;
   /** 視聴者の気配の公開範囲 */
   peerMode: 'all' | 'broadcaster' | 'off';
-  /** 視聴者の発話(プッシュトゥトーク)。未実装のため常に false */
-  viewerVoice: boolean;
+  /**
+   * 視聴者の声(押している間だけ配信者に話す)。all: 誰でも話せる(既定) / off: 受け付けない。
+   * 古いサーバーは持たない(その場合は使えない扱い)
+   */
+  voice?: 'all' | 'off';
 }
 
 /**

@@ -1,0 +1,472 @@
+/**
+ * 視聴者の声(押している間だけ話す。届け先は配信者だけ)。
+ *
+ * 配信者の声(配信者 → SFU → 視聴者)と同じ経路を逆向きに使う:
+ * - 送る側(視聴者): `ViewerVoiceSender`。初めて押したときにマイクの許可を求め、
+ *   SFUへ音声トラックを1本公開する。以後は押している間だけトラックを有効にする
+ * - 聞く側(配信者): `ViewerVoiceReceiver`。presence で知らされた視聴者のトラックを
+ *   購読して、トラックを呼び出し側へ渡す(鳴らし方は呼び出し側が決める)
+ *
+ * **他の視聴者には届かない。** 公開したトラックの名前(`vv-...`)はサーバーが付け、
+ * その名前のトラックの購読は配信者キーを持つ人にしか許さない(worker/index.ts)。
+ * どのトラックが誰のものかも配信者の接続にだけ知らされる。
+ *
+ * 「いま話している」の通知(presence の `talk`)は呼び出し側が送る。ここは音だけを扱う。
+ */
+import { anonymousAuth, withAuth, type AuthProvider } from './auth';
+import { DEFAULT_ROOM } from './room';
+
+const CF_STUN_URL = 'stun:stun.cloudflare.com:3478';
+/** 公開してからつながるまでの待ち時間の上限 */
+const CONNECT_TIMEOUT_MS = 10000;
+/**
+ * 離してからマイクを手放すまでの時間。続けて話すときに毎回マイクを開き直すと
+ * 出だしが切れるので少し持っておき、使わなければ手放す(録音中の表示を消す)
+ */
+const IDLE_RELEASE_MS = 60000;
+
+export type ViewerVoiceState =
+  /** 話していない */
+  | 'idle'
+  /** マイクの許可待ち・SFUへの接続中 */
+  | 'preparing'
+  /** 押していて、声が配信者へ流れている */
+  | 'talking'
+  /** マイクが使えない・接続できない(message に理由) */
+  | 'error';
+
+async function postJson(
+  url: string,
+  auth: AuthProvider,
+  body: unknown,
+): Promise<Record<string, unknown>> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(await auth.headers()) },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) throw new Error(String(data.error ?? `失敗しました (${res.status})`));
+  return data;
+}
+
+function describeMicError(error: unknown): string {
+  const name = (error as { name?: string } | null)?.name;
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return 'マイクの使用が許可されていません(ブラウザの設定で許可してください)';
+  }
+  if (name === 'NotFoundError') return 'マイクが見つかりません';
+  return `マイクを開始できませんでした: ${String(error)}`;
+}
+
+/** 視聴者側: 押している間だけ配信者へ声を送る */
+export class ViewerVoiceSender {
+  /** 状態の変化。talking になった/外れたときに presence へ知らせるのは呼び出し側 */
+  onState: ((state: ViewerVoiceState, message?: string) => void) | null = null;
+
+  private ticket = '';
+  private admission = '';
+  private pc: RTCPeerConnection | null = null;
+  private sender: RTCRtpSender | null = null;
+  private track: MediaStreamTrack | null = null;
+  /** 押しているか(準備が終わったときに、この値に合わせる) */
+  private wanted = false;
+  private preparing: Promise<void> | null = null;
+  private idleTimer: number | null = null;
+  private state: ViewerVoiceState = 'idle';
+  private closed = false;
+
+  constructor(
+    private readonly baseUrl: string,
+    private readonly room: string = DEFAULT_ROOM,
+    private readonly auth: AuthProvider = anonymousAuth,
+  ) {}
+
+  get current(): ViewerVoiceState {
+    return this.state;
+  }
+
+  /**
+   * presence から届く引換券。公開したトラックを自分の接続に結び付けるのに使う。
+   * presence が繋ぎ直されて引換券が変わったら、公開もやり直す(古い接続に結び付いたままだと、
+   * 配信者の一覧では「退室した人」になっていて鳴らない)
+   */
+  setTicket(ticket: string): void {
+    if (ticket === this.ticket) return;
+    this.ticket = ticket;
+    if (!this.pc) return;
+    this.teardownPeer(false);
+    // 話している最中だった(押したまま繋ぎ直された)。声は止まったので表示も戻す
+    if (this.state === 'talking') this.setState('idle');
+  }
+
+  /** 入室証(満員のルームでもSFUを使えるようにする。SfuTransport と同じもの) */
+  setAdmission(token: string): void {
+    this.admission = token;
+  }
+
+  /**
+   * 押した。**ユーザー操作の処理の中で呼ぶこと**(初回はここでマイクの許可を求める)。
+   * 準備が済んでいれば即座に声が流れ始める
+   */
+  press(): void {
+    if (this.closed) return;
+    this.wanted = true;
+    this.clearIdleTimer();
+    if (this.ready()) {
+      this.applyWanted();
+      return;
+    }
+    this.setState('preparing');
+    this.preparing ??= this.prepare().finally(() => {
+      this.preparing = null;
+    });
+  }
+
+  /** 離した。声を止める(準備中に離された場合は、準備が済んでも流さない) */
+  release(): void {
+    this.wanted = false;
+    if (this.track) this.track.enabled = false;
+    if (this.state === 'talking' || this.state === 'preparing') this.setState('idle');
+    this.scheduleIdleRelease();
+  }
+
+  /** ページを離れるとき。マイクもSFUのセッションも手放す */
+  close(): void {
+    this.closed = true;
+    this.wanted = false;
+    this.clearIdleTimer();
+    this.teardownPeer(true);
+    this.setState('idle');
+  }
+
+  private ready(): boolean {
+    return (
+      this.pc !== null &&
+      this.pc.connectionState === 'connected' &&
+      this.track !== null &&
+      this.track.readyState === 'live' &&
+      this.sender?.track === this.track
+    );
+  }
+
+  private async prepare(): Promise<void> {
+    try {
+      // getUserMedia はこの関数の最初の await より前に呼ばれる(=押した操作の中)
+      if (!this.track || this.track.readyState !== 'live') await this.acquireMic();
+      const track = this.track!;
+      // 準備中は流さない(押したままなら、準備が済んだところで流し始める)
+      track.enabled = false;
+      if (this.pc && this.sender) {
+        await this.sender.replaceTrack(track);
+      } else {
+        await this.publish(track);
+      }
+      if (this.closed) return;
+      this.applyWanted();
+      if (!this.wanted) this.scheduleIdleRelease();
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message.startsWith('マイク')
+          ? error.message
+          : `声を送れませんでした: ${error instanceof Error ? error.message : String(error)}`;
+      this.teardownPeer(false);
+      this.setState('error', message);
+    }
+  }
+
+  private async acquireMic(): Promise<void> {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('マイクを使えないブラウザです(https で開いているか確認してください)');
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        // 端末のスピーカーから出ている配信者の声を拾い返さないよう、エコー除去を必ず効かせる
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (error) {
+      throw new Error(describeMicError(error));
+    }
+    const track = stream.getAudioTracks()[0];
+    if (!track) throw new Error('マイクが見つかりません');
+    // 許可を待つ間にページを離れた・取り消された
+    if (this.closed) {
+      track.stop();
+      throw new Error('マイクを開始できませんでした(閉じられました)');
+    }
+    track.enabled = false;
+    this.track = track;
+  }
+
+  /** SFUへトラックを公開する(セッション作成とトラック公開はサーバーが1回でまとめて行う) */
+  private async publish(track: MediaStreamTrack): Promise<void> {
+    if (!this.ticket) throw new Error('サーバーとの接続を待っています。少ししてからもう一度押してください');
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: CF_STUN_URL }], bundlePolicy: 'max-bundle' });
+    this.pc = pc;
+    const transceiver = pc.addTransceiver(track, { direction: 'sendonly' });
+    this.sender = transceiver.sender;
+    const connected = new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error('接続がタイムアウトしました')), CONNECT_TIMEOUT_MS);
+      pc.addEventListener('connectionstatechange', () => {
+        if (pc.connectionState === 'connected') {
+          window.clearTimeout(timer);
+          resolve();
+        } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          window.clearTimeout(timer);
+          reject(new Error(`接続できませんでした(${pc.connectionState})`));
+        }
+      });
+    });
+    // あとで切れたら、次に押したときに公開し直す
+    pc.addEventListener('connectionstatechange', () => {
+      if (this.pc !== pc) return;
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        this.teardownPeer(false);
+        if (this.state === 'talking') this.setState('error', '接続が切れました。もう一度押してください');
+      }
+    });
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    let path = `${withAuth('/api/sfu/voice/publish', this.room, this.auth)}&vt=${encodeURIComponent(this.ticket)}`;
+    if (this.admission) path += `&adm=${encodeURIComponent(this.admission)}`;
+    const result = await postJson(`${this.baseUrl}${path}`, this.auth, {
+      sdp: offer.sdp,
+      mid: transceiver.mid,
+    });
+    if (this.pc !== pc) throw new Error('やり直されました');
+    await pc.setRemoteDescription({ type: 'answer', sdp: String(result.sdp) });
+    await connected;
+  }
+
+  private applyWanted(): void {
+    if (!this.track) return;
+    this.track.enabled = this.wanted;
+    this.setState(this.wanted ? 'talking' : 'idle');
+  }
+
+  private scheduleIdleRelease(): void {
+    this.clearIdleTimer();
+    if (!this.track) return;
+    this.idleTimer = window.setTimeout(() => {
+      this.idleTimer = null;
+      if (this.wanted) return;
+      // マイクだけ手放す。SFUのセッションは残し、次はトラックを差し替えるだけにする
+      void this.sender?.replaceTrack(null).catch(() => {});
+      this.track?.stop();
+      this.track = null;
+    }, IDLE_RELEASE_MS);
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) window.clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+  }
+
+  private teardownPeer(releaseMic: boolean): void {
+    this.pc?.close();
+    this.pc = null;
+    this.sender = null;
+    if (releaseMic) {
+      this.track?.stop();
+      this.track = null;
+    }
+  }
+
+  private setState(state: ViewerVoiceState, message?: string): void {
+    if (state === this.state && state !== 'error') return;
+    this.state = state;
+    this.onState?.(state, message);
+  }
+}
+
+/** 配信者側に知らされる、視聴者の声1人ぶん */
+export interface ViewerVoiceInfo {
+  /** presence の接続ID(気配の id と同じ) */
+  id: string;
+  sessionId: string;
+  trackName: string;
+  talking: boolean;
+}
+
+/**
+ * 終わったトラックのトランシーバがこれだけ溜まったら、誰も話していない隙に
+ * セッションを作り直す(会場で大勢が出入りしても、SDPが際限なく膨らまないように)
+ */
+const REBUILD_AFTER_DEAD = 40;
+
+/** 配信者側: 視聴者の声のトラックを購読する */
+export class ViewerVoiceReceiver {
+  /** 視聴者の声のトラックが届いた(null は外れた) */
+  onTrack: ((id: string, track: MediaStreamTrack | null) => void) | null = null;
+  onError: ((message: string) => void) | null = null;
+
+  private pc: RTCPeerConnection | null = null;
+  private sessionId: string | null = null;
+  /** 視聴者ID → 購読中の配信元(sessionId/trackName) */
+  private readonly subscribed = new Map<string, { sessionId: string; trackName: string; mid: string | null }>();
+  /** 視聴者ID → 最新の配信元(購読したいもの) */
+  private readonly wanted = new Map<string, { sessionId: string; trackName: string }>();
+  private readonly midToId = new Map<string, string>();
+  private readonly delivered = new Map<string, MediaStreamTrack>();
+  private queue: Promise<void> = Promise.resolve();
+  private dead = 0;
+  private generation = 0;
+  private closed = false;
+
+  constructor(
+    private readonly baseUrl: string,
+    private readonly room: string = DEFAULT_ROOM,
+    private readonly auth: AuthProvider = anonymousAuth,
+  ) {}
+
+  /** 声を公開した視聴者を購読する(同じ配信元なら何もしない) */
+  add(info: { id: string; sessionId: string; trackName: string }): void {
+    const current = this.wanted.get(info.id);
+    if (current?.sessionId === info.sessionId && current.trackName === info.trackName) return;
+    this.wanted.set(info.id, { sessionId: info.sessionId, trackName: info.trackName });
+    this.enqueue(() => this.subscribe(info.id));
+  }
+
+  /** 退室した視聴者 */
+  remove(id: string): void {
+    this.wanted.delete(id);
+    if (this.subscribed.delete(id)) this.dead += 1;
+    this.deliver(id, null);
+  }
+
+  /** いま知っている視聴者を全部外す(presence が切れたとき。繋がり直すと一覧が届き直す) */
+  clear(): void {
+    for (const id of [...this.wanted.keys()]) this.remove(id);
+  }
+
+  /**
+   * 誰も話していないときに呼ぶ。終わったトラックが溜まっていればセッションを作り直す
+   * (話している最中に作り直すと声が途切れるため、呼び出し側が時機を選ぶ)
+   */
+  compactIfIdle(): void {
+    if (this.dead < REBUILD_AFTER_DEAD || !this.pc) return;
+    this.enqueue(async () => {
+      this.resetPeer();
+      for (const id of this.wanted.keys()) await this.subscribe(id);
+    });
+  }
+
+  close(): void {
+    this.closed = true;
+    this.clear();
+    this.resetPeer();
+  }
+
+  private enqueue(task: () => Promise<void>): void {
+    this.queue = this.queue.then(task).catch((error: unknown) => {
+      console.warn('[viewer-voice] 購読に失敗:', error);
+      this.onError?.(error instanceof Error ? error.message : String(error));
+    });
+  }
+
+  private api(path: string): string {
+    return `${this.baseUrl}${withAuth(path, this.room, this.auth)}`;
+  }
+
+  private resetPeer(): void {
+    this.generation += 1;
+    this.pc?.close();
+    this.pc = null;
+    this.sessionId = null;
+    this.subscribed.clear();
+    this.midToId.clear();
+    this.dead = 0;
+    for (const id of [...this.delivered.keys()]) this.deliver(id, null);
+  }
+
+  private async ensurePeer(): Promise<RTCPeerConnection> {
+    if (this.pc && this.sessionId) return this.pc;
+    const generation = this.generation;
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: CF_STUN_URL }], bundlePolicy: 'max-bundle' });
+    pc.ontrack = (event) => {
+      if (this.pc !== pc || event.track.kind !== 'audio') return;
+      const mid = event.transceiver?.mid ?? null;
+      const id = mid !== null ? this.midToId.get(mid) : undefined;
+      if (id) this.deliver(id, event.track);
+    };
+    pc.onconnectionstatechange = () => {
+      if (this.pc !== pc) return;
+      if (pc.connectionState === 'failed') {
+        // 作り直して、知っている視聴者を購読し直す
+        this.enqueue(async () => {
+          if (this.pc !== pc) return;
+          this.resetPeer();
+          for (const id of this.wanted.keys()) await this.subscribe(id);
+        });
+      }
+    };
+    // 空のセッション(購読するトラックが来たらSFU側から offer が来る)
+    const session = await postJson(this.api('/api/sfu/sessions/new'), this.auth, {});
+    if (generation !== this.generation || this.closed) {
+      pc.close();
+      throw new Error('やり直されました');
+    }
+    this.pc = pc;
+    this.sessionId = String(session.sessionId);
+    return pc;
+  }
+
+  private async subscribe(id: string): Promise<void> {
+    if (this.closed) return;
+    const target = this.wanted.get(id);
+    if (!target) return;
+    const already = this.subscribed.get(id);
+    if (already?.sessionId === target.sessionId && already.trackName === target.trackName) return;
+    if (already) this.dead += 1; // 公開し直した(古いトラックは終わる)
+
+    const pc = await this.ensurePeer();
+    const result = await postJson(this.api('/api/sfu/tracks/new'), this.auth, {
+      sessionId: this.sessionId,
+      tracks: [{ location: 'remote', sessionId: target.sessionId, trackName: target.trackName }],
+    });
+    if (this.pc !== pc) return;
+    const created = result.tracks as { mid?: string; error?: unknown }[] | undefined;
+    const mid = typeof created?.[0]?.mid === 'string' ? created[0].mid : null;
+    // ontrack より先に対応を控える(setRemoteDescription の中で ontrack が来る)
+    if (mid !== null) this.midToId.set(mid, id);
+    const desc = result.sessionDescription as { type: string; sdp: string } | undefined;
+    if (result.requiresImmediateRenegotiation && desc) {
+      await pc.setRemoteDescription({ type: 'offer', sdp: desc.sdp });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await postJson(this.api('/api/sfu/renegotiate'), this.auth, {
+        sessionId: this.sessionId,
+        sdp: answer.sdp,
+      });
+    }
+    if (this.pc !== pc) return;
+    // 購読の途中で退室・公開し直しがあった
+    const latest = this.wanted.get(id);
+    if (!latest || latest.sessionId !== target.sessionId) {
+      this.dead += 1;
+      return;
+    }
+    this.subscribed.set(id, { ...target, mid });
+    // 再ネゴシエーションが起きなかった回は ontrack が来ないので、受信側から拾う
+    if (mid !== null && !this.delivered.has(id)) {
+      const track = pc
+        .getTransceivers()
+        .find((t) => t.mid === mid)
+        ?.receiver.track;
+      if (track && track.readyState === 'live') this.deliver(id, track);
+    }
+  }
+
+  private deliver(id: string, track: MediaStreamTrack | null): void {
+    if ((this.delivered.get(id) ?? null) === track) return;
+    if (track) this.delivered.set(id, track);
+    else this.delivered.delete(id);
+    try {
+      this.onTrack?.(id, track);
+    } catch (error) {
+      console.warn('[viewer-voice] トラックの受け渡しで例外:', error);
+    }
+  }
+}
