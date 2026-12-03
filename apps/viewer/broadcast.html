@@ -771,7 +771,7 @@
           <div id="vv-sink" hidden></div>
           <details class="note">
             <summary>ⓘ 視聴者の声について(ヘッドホン推奨)</summary>
-            ・視聴者が「🎙 押して話す」を押している間だけ、その人の声がここで鳴ります。<strong>届くのは配信者(このページ)だけ</strong>で、ほかの視聴者には流れません<br />
+            ・視聴者が「🎙 押して話す」を押している間だけ(ルーム設定が「話せば届く」なら、話したときだけ)、その人の声がここで鳴ります。<strong>届くのは配信者(このページ)だけ</strong>で、ほかの視聴者には流れません<br />
             ・<strong>ヘッドホンを使ってください。</strong>スピーカーで鳴らすと、視聴者の声が配信者のマイクに回り込んで全員へ流れることがあります(エコー除去は効かせていますが、会場のスピーカーの音までは消せません)<br />
             ・話している人はプレビュー(VRの中でも)の気配の頭の上に緑の輪が出ます。一覧の色は気配の色と同じです<br />
             ・「全部ミュート」はこのブラウザに覚えます。一人ずつのミュートは、その人が退室するまで有効です<br />
@@ -1048,7 +1048,8 @@
             </div>
             <div class="row">
               <span class="ar-label">視聴者の声を</span>
-              <button class="small" data-voice="all">受け付ける</button>
+              <button class="small" data-voice="ptt" title="配信向け。視聴者は「🎙 押して話す」を押している間だけ話せる">押して話す</button>
+              <button class="small" data-voice="open" title="現地体験向け。視聴者は話せばそのまま届く(声を検出したときだけ送る。視聴者側でマイクを切れる)">話せば届く(現地体験)</button>
               <button class="small" data-voice="off">止める</button>
             </div>
             <div class="row">

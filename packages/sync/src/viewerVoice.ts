@@ -1,5 +1,10 @@
 /**
- * 視聴者の声(押している間だけ話す。届け先は配信者だけ)。
+ * 視聴者の声(届け先は配信者だけ)。
+ *
+ * 話し方は2つ(ルーム設定で配信者が選ぶ):
+ * - 押して話す(配信向け): `press()` / `release()`。押している間だけ流す
+ * - 話せば届く(現地体験向け): `startOpen()` / `stopOpen()`。マイクを開いたままにし、
+ *   端末の中で声を検出したときだけ流す(ざわめきや無音の間は流さない)
  *
  * 配信者の声(配信者 → SFU → 視聴者)と同じ経路を逆向きに使う:
  * - 送る側(視聴者): `ViewerVoiceSender`。初めて押したときにマイクの許可を求め、
@@ -24,14 +29,33 @@ const CONNECT_TIMEOUT_MS = 10000;
  * 出だしが切れるので少し持っておき、使わなければ手放す(録音中の表示を消す)
  */
 const IDLE_RELEASE_MS = 60000;
+/** 話せば届く: 接続が切れたときに公開し直すまでの待ち時間 */
+const OPEN_RETRY_MS = 3000;
+
+/**
+ * 話せば届く: 声の検出。マイクの音量(dBFS)を周りの騒がしさ(下限を追う推定値)と比べ、
+ * 十分に大きい音が続いたら「話している」、しばらく静かなら「話し終わった」とする。
+ * 会場のざわめきは推定値が上がって吸収し、近くで話す本人の声だけを拾う狙い
+ */
+const VAD_INTERVAL_MS = 40;
+/** 周りの騒がしさより、これだけ大きければ声とみなす(dB) */
+const VAD_MARGIN_DB = 10;
+/** これより小さい音は声とみなさない(静かな部屋での小さな物音よけ) */
+const VAD_MIN_DB = -55;
+/** 声とみなす音がこの回数(×40ms)続いたら話し始めとする(咳払い・物音の一瞬はよける) */
+const VAD_ONSET_TICKS = 2;
+/** 声が途切れてからこれだけ静かなら話し終わり(言葉の間で切れないように) */
+const VAD_HANGOVER_MS = 800;
 
 export type ViewerVoiceState =
   /** 話していない */
   | 'idle'
   /** マイクの許可待ち・SFUへの接続中 */
   | 'preparing'
-  /** 押していて、声が配信者へ流れている */
+  /** 押していて(話せば届くでは、声を検出していて)、声が配信者へ流れている */
   | 'talking'
+  /** 話せば届く: マイクを開いて声を待っている(いまは流していない) */
+  | 'listening'
   /** マイクが使えない・接続できない(message に理由) */
   | 'error';
 
@@ -59,7 +83,20 @@ function describeMicError(error: unknown): string {
   return `マイクを開始できませんでした: ${String(error)}`;
 }
 
-/** 視聴者側: 押している間だけ配信者へ声を送る */
+interface VoiceDetector {
+  source: MediaStreamAudioSourceNode;
+  analyser: AnalyserNode;
+  /** 検出用の複製。送るトラックは話していない間 enabled=false で無音になるため、複製を聞く */
+  clone: MediaStreamTrack;
+  original: MediaStreamTrack;
+  timer: number;
+  buffer: Float32Array<ArrayBuffer>;
+  floorDb: number;
+  above: number;
+  lastVoiceAt: number;
+}
+
+/** 視聴者側: 配信者へ声を送る(押して話す/話せば届く) */
 export class ViewerVoiceSender {
   /** 状態の変化。talking になった/外れたときに presence へ知らせるのは呼び出し側 */
   onState: ((state: ViewerVoiceState, message?: string) => void) | null = null;
@@ -75,6 +112,11 @@ export class ViewerVoiceSender {
   private idleTimer: number | null = null;
   private state: ViewerVoiceState = 'idle';
   private closed = false;
+  /** 話せば届く(マイクを開いたまま、声を検出したときだけ流す) */
+  private open = false;
+  private detectorContext: AudioContext | null = null;
+  private detector: VoiceDetector | null = null;
+  private retryTimer: number | null = null;
 
   constructor(
     private readonly baseUrl: string,
@@ -84,6 +126,11 @@ export class ViewerVoiceSender {
 
   get current(): ViewerVoiceState {
     return this.state;
+  }
+
+  /** 話せば届くでマイクを開いているか */
+  get isOpen(): boolean {
+    return this.open;
   }
 
   /**
@@ -96,6 +143,12 @@ export class ViewerVoiceSender {
     this.ticket = ticket;
     if (!this.pc) return;
     this.teardownPeer(false);
+    // 話せば届く: マイクは開いたままなので、新しい接続に公開し直す(押し直しは要らない)
+    if (this.open) {
+      this.wanted = false;
+      this.prepareInBackground();
+      return;
+    }
     // 話している最中だった(押したまま繋ぎ直された)。声は止まったので表示も戻す
     if (this.state === 'talking') this.setState('idle');
   }
@@ -110,34 +163,89 @@ export class ViewerVoiceSender {
    * 準備が済んでいれば即座に声が流れ始める
    */
   press(): void {
-    if (this.closed) return;
+    if (this.closed || this.open) return;
     this.wanted = true;
     this.clearIdleTimer();
     if (this.ready()) {
       this.applyWanted();
       return;
     }
-    this.setState('preparing');
-    this.preparing ??= this.prepare().finally(() => {
-      this.preparing = null;
-    });
+    this.prepareInBackground();
   }
 
   /** 離した。声を止める(準備中に離された場合は、準備が済んでも流さない) */
   release(): void {
+    if (this.open) return;
     this.wanted = false;
     if (this.track) this.track.enabled = false;
     if (this.state === 'talking' || this.state === 'preparing') this.setState('idle');
     this.scheduleIdleRelease();
   }
 
+  /**
+   * 話せば届く: マイクを開く。**ユーザー操作の処理の中で呼ぶのが望ましい**
+   * (初回のマイクの許可と、声の検出に使う AudioContext の開始のため。
+   * 許可済みなら操作の外でも開けるが、検出が止まっていたら次の操作で `resume()` する)
+   */
+  startOpen(): void {
+    if (this.closed) return;
+    this.open = true;
+    this.wanted = false;
+    this.clearIdleTimer();
+    this.resume();
+    if (this.ready()) {
+      this.applyWanted();
+      return;
+    }
+    this.prepareInBackground();
+  }
+
+  /** 話せば届く: マイクを切る(すぐに手放し、録音中の表示も消す) */
+  stopOpen(): void {
+    if (!this.open) return;
+    this.open = false;
+    this.wanted = false;
+    this.clearRetryTimer();
+    this.stopDetector();
+    if (this.track) this.track.enabled = false;
+    void this.sender?.replaceTrack(null).catch(() => {});
+    this.track?.stop();
+    this.track = null;
+    this.setState('idle');
+  }
+
+  /** 声の検出が止まっていたら動かし直す(ユーザー操作の中で呼ぶ) */
+  resume(): void {
+    if (!this.open) return;
+    if (!this.detectorContext) {
+      try {
+        this.detectorContext = new AudioContext();
+      } catch {
+        return;
+      }
+    }
+    if (this.detectorContext.state === 'suspended') void this.detectorContext.resume().catch(() => {});
+  }
+
   /** ページを離れるとき。マイクもSFUのセッションも手放す */
   close(): void {
     this.closed = true;
+    this.open = false;
     this.wanted = false;
     this.clearIdleTimer();
+    this.clearRetryTimer();
+    this.stopDetector();
+    void this.detectorContext?.close().catch(() => {});
+    this.detectorContext = null;
     this.teardownPeer(true);
     this.setState('idle');
+  }
+
+  private prepareInBackground(): void {
+    this.setState('preparing');
+    this.preparing ??= this.prepare().finally(() => {
+      this.preparing = null;
+    });
   }
 
   private ready(): boolean {
@@ -164,13 +272,18 @@ export class ViewerVoiceSender {
       }
       if (this.closed) return;
       this.applyWanted();
-      if (!this.wanted) this.scheduleIdleRelease();
+      if (!this.wanted && !this.open) this.scheduleIdleRelease();
     } catch (error) {
       const message =
         error instanceof Error && error.message.startsWith('マイク')
           ? error.message
           : `声を送れませんでした: ${error instanceof Error ? error.message : String(error)}`;
       this.teardownPeer(false);
+      if (this.open) {
+        // マイクが使えないなら諦める。接続の失敗なら少し待って公開し直す
+        if (!this.track || this.track.readyState !== 'live') this.stopOpen();
+        else this.retryOpenSoon();
+      }
       this.setState('error', message);
     }
   }
@@ -223,7 +336,14 @@ export class ViewerVoiceSender {
       if (this.pc !== pc) return;
       if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
         this.teardownPeer(false);
-        if (this.state === 'talking') this.setState('error', '接続が切れました。もう一度押してください');
+        if (this.open) {
+          this.wanted = false;
+          if (this.track) this.track.enabled = false;
+          this.setState('error', '接続が切れました。つなぎ直しています');
+          this.retryOpenSoon();
+        } else if (this.state === 'talking') {
+          this.setState('error', '接続が切れました。もう一度押してください');
+        }
       }
     });
 
@@ -242,6 +362,12 @@ export class ViewerVoiceSender {
 
   private applyWanted(): void {
     if (!this.track) return;
+    if (this.open) {
+      this.startDetector(this.track);
+      this.track.enabled = this.wanted;
+      this.setState(this.wanted ? 'talking' : 'listening');
+      return;
+    }
     this.track.enabled = this.wanted;
     this.setState(this.wanted ? 'talking' : 'idle');
   }
@@ -257,6 +383,84 @@ export class ViewerVoiceSender {
       this.track?.stop();
       this.track = null;
     }, IDLE_RELEASE_MS);
+  }
+
+  private retryOpenSoon(): void {
+    this.clearRetryTimer();
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = null;
+      if (this.open && !this.closed && !this.ready()) this.prepareInBackground();
+    }, OPEN_RETRY_MS);
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+  }
+
+  /** 話せば届く: マイクの音量を見張り、声の間だけトラックを有効にする */
+  private startDetector(track: MediaStreamTrack): void {
+    if (this.detector?.original === track) return;
+    this.stopDetector();
+    this.resume();
+    const context = this.detectorContext;
+    if (!context) return;
+    const clone = track.clone();
+    clone.enabled = true;
+    const source = context.createMediaStreamSource(new MediaStream([clone]));
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 1024;
+    source.connect(analyser);
+    const detector: VoiceDetector = {
+      source,
+      analyser,
+      clone,
+      original: track,
+      timer: 0,
+      buffer: new Float32Array(analyser.fftSize),
+      floorDb: -70,
+      above: 0,
+      lastVoiceAt: 0,
+    };
+    // requestAnimationFrame はWebXRの最中に止まるので、タイマーで回す
+    detector.timer = window.setInterval(() => this.detect(detector), VAD_INTERVAL_MS);
+    this.detector = detector;
+  }
+
+  private detect(detector: VoiceDetector): void {
+    if (this.detector !== detector || !this.open) return;
+    detector.analyser.getFloatTimeDomainData(detector.buffer);
+    let sum = 0;
+    for (const v of detector.buffer) sum += v * v;
+    const db = 20 * Math.log10(Math.sqrt(sum / detector.buffer.length) + 1e-9);
+    const speaking = this.wanted;
+    // 周りの騒がしさの推定: 静かになればすぐ下げ、うるさくなればゆっくり上げる。
+    // 話している間はさらにゆっくり(言葉の間で下がるので声は騒がしさに取り違えない一方、
+    // 会場で音楽が鳴り始めたような途切れない音では、数十秒で「話し中」から戻る)
+    if (db < detector.floorDb) detector.floorDb += (db - detector.floorDb) * 0.2;
+    else detector.floorDb += (db - detector.floorDb) * (speaking ? 0.002 : 0.005);
+    detector.floorDb = Math.min(-30, Math.max(-90, detector.floorDb));
+
+    const loud = db > Math.max(detector.floorDb + VAD_MARGIN_DB, VAD_MIN_DB);
+    detector.above = loud ? detector.above + 1 : 0;
+    const now = performance.now();
+    if (loud && (speaking || detector.above >= VAD_ONSET_TICKS)) detector.lastVoiceAt = now;
+    const next = speaking
+      ? now - detector.lastVoiceAt < VAD_HANGOVER_MS
+      : detector.above >= VAD_ONSET_TICKS;
+    if (next === speaking) return;
+    this.wanted = next;
+    // 公開が済んでいなければ、済んだところで applyWanted が呼ばれる
+    if (this.ready()) this.applyWanted();
+  }
+
+  private stopDetector(): void {
+    const detector = this.detector;
+    if (!detector) return;
+    this.detector = null;
+    window.clearInterval(detector.timer);
+    detector.source.disconnect();
+    detector.clone.stop();
   }
 
   private clearIdleTimer(): void {

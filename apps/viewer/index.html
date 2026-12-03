@@ -240,6 +240,17 @@
         color: #fff;
         box-shadow: 0 0 0 4px rgba(255, 90, 120, 0.35);
       }
+      /* 話せば届く: マイクON(声を待っている)は緑、OFFは控えめに */
+      #talk-button.listening,
+      #ar-talk.listening {
+        border-color: #6fdc8c;
+        color: #bff0cf;
+        box-shadow: 0 0 0 3px rgba(111, 220, 140, 0.3);
+      }
+      #talk-button.mic-off,
+      #ar-talk.mic-off {
+        opacity: 0.75;
+      }
       #talk-button.preparing,
       #ar-talk.preparing {
         border-color: #ffd27a;
@@ -667,7 +678,7 @@
       <section id="page-desc">
         <h2>操作</h2>
         <p>ドラッグで回転、ホイール/ピンチでズーム、右ドラッグ(2本指ドラッグ)で移動できます。</p>
-        <p>「🎙 押して話す」(PCはスペースキーでも)を押している間だけ、配信者に声が届きます。ほかの視聴者には聞こえません。会場ではイヤホンをお使いください。</p>
+        <p>「🎙 押して話す」(PCはスペースキーでも)を押している間だけ、配信者に声が届きます。現地体験のルームでは、マイクをONにしておけば話すだけで届きます(「🎙 マイク」ボタンでいつでもOFFにできます)。どちらも、ほかの視聴者には聞こえません。会場ではイヤホンをお使いください。</p>
         <h2>これはなに?</h2>
         <p>
           Webカメラのトラッキング(VSeeFace)をポーズデータとしてCloudflare Realtime

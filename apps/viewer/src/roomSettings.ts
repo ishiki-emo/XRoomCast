@@ -8,7 +8,7 @@
  */
 import qrcode from 'qrcode-generator';
 import { withRoom, type AuthProvider } from '@xroomcast/sync';
-import type { RoomSettings } from './config';
+import { normalizeVoice, type RoomSettings } from './config';
 import { eyejackUrl } from './eyejack';
 
 /**
@@ -160,7 +160,9 @@ export function setupRoomSettings(options: {
     const access = settings.access === 'invite' ? '招待された人だけ' : '誰でも視聴できます';
     const capacity = settings.capacity === null ? '人数無制限' : `上限 ${settings.capacity} 人`;
     const chat = settings.chat ? 'コメントあり' : 'コメントなし';
-    const voice = settings.voice === 'all' ? '視聴者の声あり' : '視聴者の声なし';
+    const voiceMode = normalizeVoice(settings.voice);
+    const voice =
+      voiceMode === 'open' ? '視聴者の声: 話せば届く' : voiceMode === 'ptt' ? '視聴者の声: 押して話す' : '視聴者の声なし';
     return `${access} / ${capacity} / ${chat} / ${voice}`;
   }
 
@@ -182,7 +184,7 @@ export function setupRoomSettings(options: {
       button.classList.toggle('on', (button.dataset.stopped === 'on') === settings.stopped);
     }
     for (const button of voiceButtons) {
-      button.classList.toggle('on', button.dataset.voice === settings.voice);
+      button.classList.toggle('on', button.dataset.voice === normalizeVoice(settings.voice));
       // 古いサーバー(声の設定を持たない)では押しても効かない
       button.disabled = settings.voice === undefined;
     }
@@ -223,7 +225,8 @@ export function setupRoomSettings(options: {
   }
   for (const button of voiceButtons) {
     button.addEventListener('click', () => {
-      void patch({ voice: button.dataset.voice === 'off' ? 'off' : 'all' });
+      const voice = button.dataset.voice;
+      if (voice === 'ptt' || voice === 'open' || voice === 'off') void patch({ voice });
     });
   }
   for (const button of peerButtons) {

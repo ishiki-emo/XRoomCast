@@ -65,10 +65,21 @@ export interface RoomSettings {
   /** 視聴者の気配の公開範囲 */
   peerMode: 'all' | 'broadcaster' | 'off';
   /**
-   * 視聴者の声(押している間だけ配信者に話す)。all: 誰でも話せる(既定) / off: 受け付けない。
+   * 視聴者の声(届け先は配信者だけ)。
+   * ptt: 押している間だけ話す(既定・配信向け) / open: 話せばそのまま届く(現地体験向け) / off: 受け付けない。
+   * 'all' は ptt しか無かった頃のサーバーの値で、ptt と同じ扱い。
    * 古いサーバーは持たない(その場合は使えない扱い)
    */
-  voice?: 'all' | 'off';
+  voice?: 'ptt' | 'open' | 'all' | 'off';
+}
+
+export type VoiceMode = 'ptt' | 'open' | 'off';
+
+/** ルーム設定の声の値を読む('all' は ptt。持たない古いサーバーは使えない扱いで off) */
+export function normalizeVoice(value: RoomSettings['voice']): VoiceMode {
+  if (value === 'ptt' || value === 'all') return 'ptt';
+  if (value === 'open') return 'open';
+  return 'off';
 }
 
 /**
