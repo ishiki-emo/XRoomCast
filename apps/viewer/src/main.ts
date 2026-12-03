@@ -8,11 +8,13 @@ import { createAuth } from './auth';
 import {
   DEFAULT_VRM_PATH,
   defaultServerUrls,
+  normalizeVoice,
   readConfig,
   sameOriginWebSocketUrl,
   type RoomSettings,
   type StageState,
   type TransportKind,
+  type VoiceMode,
 } from './config';
 import type { ShadowMode } from '@xroomcast/viewer-core';
 import { DemoController } from './demo';
@@ -272,12 +274,13 @@ const settingsPanel = new SpatialPanel({
       onSelect: (value) => setAudioMuted(value === 'sound-off'),
     },
     {
-      // 視聴者の声。トリガー/ピンチを押している間だけ配信者に届く(離すと止まる)。
+      // 視聴者の声。押して話すでは、トリガー/ピンチを押している間だけ配信者に届く(離すと止まる)。
+      // 話せば届くでは、マイクのON/OFFの切り替えになる(refreshTalkButtons が差し替える)。
       // 見出しに状態(準備中・話している・使えない理由)を出す(HMDでは画面の案内が見えないため)
       title: TALK_PANEL_TITLE,
       options: [{ label: '🎙 押している間 話す', value: 'talk', hold: true }],
       initial: '',
-      onSelect: () => startTalk(),
+      onSelect: () => onTalkPanelSelect(),
       onRelease: () => stopTalk(),
     },
     {
@@ -742,10 +745,16 @@ setAudioMuted(true);
 
 // 「ARで見る」を押した時点で音声もONにする(ARの中から2D画面のボタンは押せないため)。
 // 音声を自動でONにするのはここだけ。以降のON/OFFはパネル・画面のトグルだけで変える
-arController.onEnterGesture = () => setAudioMuted(false);
+arController.onEnterGesture = () => {
+  setAudioMuted(false);
+  // 話せば届く: ARに入る操作でマイクも開く(ARの中からは2D画面のボタンを押せないため)。
+  // Questでは許可の確認がARの裏に隠れるので、許可済みのときだけ開く(まだならARの前に押してもらう)
+  if (micPermission === 'granted' || !looksLikeHmd) maybeOpenMic(true);
+};
 // AR中のトリガー/ピンチ: ONのまま AudioContext が止まっていたら起こし直すだけ。
 // パネルの「OFF」を押したトリガーの select もここへ来るので、ミュートは解除しない
 arController.onXrGesture = () => {
+  voiceSender.resume();
   if (!audioMuted) void spatialAudio.resume();
 };
 
@@ -785,13 +794,17 @@ function setPeersVisible(on: boolean): void {
 }
 setPeersVisible(peers.isEnabled);
 
-// ---- 視聴者の声(押している間だけ配信者に話す。ほかの視聴者には届かない) ----
+// ---- 視聴者の声(配信者にだけ届く。ほかの視聴者には届かない) ----
+// 話し方はルーム設定で配信者が選ぶ:
+// - 押して話す(配信向け): 押している間だけ流す
+// - 話せば届く(現地体験向け): マイクを開いたままにし、声を検出したときだけ流す。
+//   視聴者はマイクのON/OFFだけを切り替える(既定はON。「ARで見る」を押したときに開く)
 const talkButton = document.getElementById('talk-button') as HTMLButtonElement;
 const arTalkButton = document.getElementById('ar-talk') as HTMLButtonElement;
 const talkPanelSection = 1; // settingsPanel の2番目の欄
 const voiceSender = new ViewerVoiceSender(location.origin, config.room, auth);
-/** ルーム設定で声を受け付けているか(古いサーバーは設定を持たないので使えない扱い) */
-let voiceAllowed = false;
+/** ルーム設定の話し方(古いサーバーは設定を持たないので使えない扱い) */
+let voiceMode: VoiceMode = 'off';
 /** presence から引換券が届いているか(声を公開するのに要る) */
 let voiceTicketReady = false;
 /** presence へ「話している」と伝えたか(離したときに必ず取り消すため) */
@@ -806,8 +819,22 @@ void navigator.permissions
   .then((status) => {
     micPermission = status.state;
     status.addEventListener('change', () => (micPermission = status.state));
+    // 許可済みなら、話せば届くのルームでは操作を待たずにマイクを開ける
+    maybeOpenMic();
   })
   .catch(() => {});
+const MIC_OFF_KEY = 'xroomcast.viewerVoice.micOff';
+/** 話せば届く: 視聴者がマイクをONにしておきたいか(既定ON。OFFにしたらこの端末に覚える) */
+let micWanted = true;
+try {
+  micWanted = localStorage.getItem(MIC_OFF_KEY) !== '1';
+} catch {
+  // 覚えられないだけ
+}
+/** Questのブラウザ(ARに入る前の判定用。AR中は arController.deviceKind で分かる) */
+const looksLikeHmd = /OculusBrowser|Quest/i.test(navigator.userAgent);
+const HMD_MIC_HINT_PTT = 'ARを出て「🎙 押して話す」を一度押し、マイクを許可してから戻ってください';
+const HMD_MIC_HINT_OPEN = 'ARを出て「🎙 マイクをONにする」を押し、マイクを許可してから戻ってください';
 
 function announceTalk(on: boolean): void {
   if (on === talkAnnounced) return;
@@ -819,28 +846,74 @@ function announceTalk(on: boolean): void {
   talkAnnounced = on;
 }
 
+function voiceUsable(): boolean {
+  return voiceMode !== 'off' && voiceTicketReady;
+}
+
+/** ボタンの見た目を、話し方と送る側の状態に合わせる */
 function refreshTalkButtons(): void {
-  const usable = voiceAllowed && voiceTicketReady;
+  const usable = voiceUsable();
   talkButton.hidden = !usable;
   arTalkButton.hidden = !usable;
+  const state = voiceSender.current;
+  const open = voiceMode === 'open';
+  const micOn = open && voiceSender.isOpen;
+  for (const button of [talkButton, arTalkButton]) {
+    button.classList.toggle('talking', state === 'talking');
+    button.classList.toggle('preparing', state === 'preparing');
+    button.classList.toggle('listening', micOn && state === 'listening');
+    button.classList.toggle('mic-off', open && !micOn);
+  }
+  if (open) {
+    talkButton.textContent = !micOn
+      ? '🎙 マイクをONにする'
+      : state === 'talking'
+        ? '🎙 話しています…(押すとマイクOFF)'
+        : state === 'preparing'
+          ? '🎙 準備中…'
+          : '🎙 マイクON・話せば届きます(押すとOFF)';
+    talkButton.title = '話せばそのまま配信者に届きます(ほかの視聴者には届きません)。押すとマイクを切り替えます';
+    arTalkButton.innerHTML = `<span class="ar-talk-icon">${micOn ? '🎙' : '🔇'}</span>${micOn ? 'ON' : 'OFF'}`;
+    arTalkButton.setAttribute('aria-label', micOn ? 'マイクをOFFにする' : 'マイクをONにする');
+    settingsPanel.setOption('talk', {
+      label: micOn ? '🔇 マイクをOFFにする' : '🎙 マイクをONにする(話せば届く)',
+      hold: false,
+      action: true,
+    });
+  } else {
+    talkButton.textContent =
+      state === 'talking' ? '🎙 話しています…' : state === 'preparing' ? '🎙 準備中…' : '🎙 押して話す';
+    talkButton.title = '押している間だけ、配信者に声が届きます(ほかの視聴者には届きません)';
+    arTalkButton.innerHTML = '<span class="ar-talk-icon">🎙</span>話す';
+    arTalkButton.setAttribute('aria-label', '押している間だけ配信者に話す');
+    settingsPanel.setOption('talk', { label: '🎙 押している間 話す', hold: true, action: false });
+  }
   if (!usable) settingsPanel.setSectionTitle(talkPanelSection, `${TALK_PANEL_TITLE}: 使えません`);
 }
 
-/** 押した。どの入口(2D画面・スマホAR・HMDのパネル・スペースキー)からもここへ来る */
+/** HMDのAR中で、マイクの許可がまだ(許可の確認がARの裏に隠れる)か */
+function micBlockedInHmd(): boolean {
+  return arController.isPresenting && arController.deviceKind === 'hmd' && micPermission !== 'granted';
+}
+
+/** 使えないときの案内(パネルの見出しとARの案内)。使えるなら false */
+function explainUnusable(): boolean {
+  if (voiceUsable()) return false;
+  const reason =
+    voiceMode === 'off' ? 'このルームでは視聴者の声を受け付けていません' : 'サーバーとの接続を待っています';
+  settingsPanel.setSectionTitle(talkPanelSection, reason);
+  arController.showHint(reason);
+  settingsPanel.release();
+  return true;
+}
+
+/** 押して話す: 押した。どの入口(2D画面・スマホAR・HMDのパネル・スペースキー)からもここへ来る */
 function startTalk(): void {
-  if (!voiceAllowed || !voiceTicketReady) {
-    const reason = !voiceAllowed
-      ? 'このルームでは視聴者の声を受け付けていません'
-      : 'サーバーとの接続を待っています';
-    settingsPanel.setSectionTitle(talkPanelSection, reason);
-    arController.showHint(reason);
-    settingsPanel.release();
-    return;
-  }
-  if (arController.isPresenting && arController.deviceKind === 'hmd' && micPermission !== 'granted') {
+  if (voiceMode === 'open') return;
+  if (explainUnusable()) return;
+  if (micBlockedInHmd()) {
     // 許可の確認がARの裏に出て押せないため、ここでは求めない
-    const message = 'ARを出て「🎙 押して話す」を一度押し、マイクを許可してから戻ってください';
-    settingsPanel.setSectionTitle(talkPanelSection, message);
+    settingsPanel.setSectionTitle(talkPanelSection, HMD_MIC_HINT_PTT);
     settingsPanel.release();
     return;
   }
@@ -851,44 +924,95 @@ function stopTalk(): void {
   voiceSender.release();
 }
 
+/**
+ * 話せば届く: 条件がそろっていればマイクを開く。
+ * `gesture` はユーザー操作の中から呼んだとき(許可の確認を出してよい)
+ */
+function maybeOpenMic(gesture = false): void {
+  if (voiceMode !== 'open' || !micWanted || !voiceUsable() || voiceSender.isOpen) return;
+  if (document.visibilityState === 'hidden') return;
+  if (micPermission !== 'granted') {
+    // 許可がまだなら、操作の中でだけ求める(読み込んだだけで確認を出さない)
+    if (!gesture) return;
+    if (micBlockedInHmd()) {
+      settingsPanel.setSectionTitle(talkPanelSection, HMD_MIC_HINT_OPEN);
+      arController.showHint(HMD_MIC_HINT_OPEN);
+      return;
+    }
+  }
+  voiceSender.startOpen();
+  refreshTalkButtons();
+}
+
+/** 話せば届く: マイクのON/OFF(視聴者が押す)。ユーザー操作の中から呼ぶ */
+function setMicWanted(on: boolean): void {
+  micWanted = on;
+  try {
+    localStorage.setItem(MIC_OFF_KEY, on ? '0' : '1');
+  } catch {
+    // 覚えられないだけ
+  }
+  if (on) {
+    if (explainUnusable()) return;
+    maybeOpenMic(true);
+  } else {
+    voiceSender.stopOpen();
+    settingsPanel.setSectionTitle(talkPanelSection, '🔇 マイクOFF(配信者に声は届きません)');
+  }
+  refreshTalkButtons();
+}
+
 voiceSender.onState = (state: ViewerVoiceState, message?: string) => {
   const talking = state === 'talking';
   // 声が流れた=マイクは許可済み(許可の状態を問い合わせられないブラウザでも、以後はAR中に話せる)
-  if (talking) micPermission = 'granted';
+  if (talking || state === 'listening') micPermission = 'granted';
   announceTalk(talking);
   // 端末のスピーカーから出る配信者の声をマイクが拾い返さないよう、話している間は絞る
   spatialAudio.setDucked(talking);
-  for (const button of [talkButton, arTalkButton]) {
-    button.classList.toggle('talking', talking);
-    button.classList.toggle('preparing', state === 'preparing');
-  }
-  talkButton.textContent =
-    state === 'talking' ? '🎙 話しています…' : state === 'preparing' ? '🎙 準備中…' : '🎙 押して話す';
+  refreshTalkButtons();
   const title =
     state === 'talking'
       ? '🎙 話しています(配信者にだけ届いています)'
-      : state === 'preparing'
-        ? '🎙 マイクと接続を準備中…'
-        : state === 'error'
-          ? (message ?? '声を送れませんでした')
-          : TALK_PANEL_TITLE;
+      : state === 'listening'
+        ? '🎙 マイクON・話せば配信者に届きます'
+        : state === 'preparing'
+          ? '🎙 マイクと接続を準備中…'
+          : state === 'error'
+            ? (message ?? '声を送れませんでした')
+            : voiceMode === 'open'
+              ? '🔇 マイクOFF(配信者に声は届きません)'
+              : TALK_PANEL_TITLE;
   settingsPanel.setSectionTitle(talkPanelSection, title);
   if (state === 'error') {
     setStatus(message ?? '声を送れませんでした', true);
     arController.showHint(message ?? '声を送れませんでした');
     // 失敗したら押していない状態へ戻す(パネルの緑も消す)
     settingsPanel.release();
-  } else if (state === 'talking') {
+  } else if (state === 'talking' && voiceMode !== 'open') {
+    // 話せば届くでは話すたびに出すとうるさいので、ボタンの色と見出しだけで示す
     arController.showHint('話しています(配信者にだけ届いています)');
   }
 };
 
-/** DOMのボタンを「押している間だけ」にする(ポインタを捕まえて、外へずれても離すまで続ける) */
-function bindHoldToTalk(button: HTMLButtonElement): void {
+/** HMDのパネルの「話す」欄。押して話すでは押している間、話せば届くではマイクの切り替え */
+function onTalkPanelSelect(): void {
+  if (voiceMode === 'open') setMicWanted(!voiceSender.isOpen);
+  else startTalk();
+}
+
+/**
+ * DOMのボタン。押して話すでは「押している間だけ」(ポインタを捕まえて、外へずれても離すまで続ける)、
+ * 話せば届くではタップでマイクを切り替える
+ */
+function bindTalkButton(button: HTMLButtonElement): void {
   // スマホARで、このボタンのタップがXRのselect(=アバターの設置)にならないようにする
   button.addEventListener('beforexrselect', (event) => event.preventDefault());
   button.addEventListener('pointerdown', (event) => {
     event.preventDefault();
+    if (voiceMode === 'open') {
+      setMicWanted(!voiceSender.isOpen);
+      return;
+    }
     try {
       button.setPointerCapture(event.pointerId);
     } catch {
@@ -902,13 +1026,13 @@ function bindHoldToTalk(button: HTMLButtonElement): void {
   // 長押しでメニューや文字選択が出ないようにする
   button.addEventListener('contextmenu', (event) => event.preventDefault());
 }
-bindHoldToTalk(talkButton);
-bindHoldToTalk(arTalkButton);
+bindTalkButton(talkButton);
+bindTalkButton(arTalkButton);
 
-// PC: スペースキーを押している間も話せる(入力欄に文字を打っているときは除く)
+// PC: スペースキーを押している間も話せる(押して話すのときだけ。入力欄に文字を打っているときは除く)
 let spaceHeld = false;
 window.addEventListener('keydown', (event) => {
-  if (event.code !== 'Space' || event.repeat || talkButton.hidden) return;
+  if (event.code !== 'Space' || event.repeat || talkButton.hidden || voiceMode !== 'ptt') return;
   const target = event.target as HTMLElement | null;
   if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
     return;
@@ -922,7 +1046,11 @@ window.addEventListener('keyup', (event) => {
   spaceHeld = false;
   stopTalk();
 });
-// タブを離れた・閉じたら必ず止める(押しっぱなしのまま流し続けない)
+// 話せば届く: 声の検出が止まっていたら、ページを触ったときに動かし直す
+for (const type of ['pointerdown', 'keydown'] as const) {
+  window.addEventListener(type, () => voiceSender.resume(), { capture: true });
+}
+// タブを離れた・閉じたら必ず止める(押しっぱなしのまま流し続けない。話せば届くもマイクを閉じる)
 window.addEventListener('blur', () => {
   if (spaceHeld) {
     spaceHeld = false;
@@ -930,7 +1058,14 @@ window.addEventListener('blur', () => {
   }
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') stopTalk();
+  if (document.visibilityState === 'hidden') {
+    stopTalk();
+    // 視聴者の「ON」の選択は覚えたまま、戻ってきたら開き直す
+    voiceSender.stopOpen();
+    refreshTalkButtons();
+  } else {
+    maybeOpenMic();
+  }
 });
 window.addEventListener('pagehide', () => voiceSender.close());
 refreshTalkButtons();
@@ -1021,9 +1156,15 @@ function applyPeerMode(mode: string | undefined): void {
 function applyRoomSettings(settings: RoomSettings): void {
   applyPeerMode(settings.peerMode);
   chatAllowed = settings.chat;
-  // 視聴者の声。止められたら話している最中でも止める
-  voiceAllowed = settings.voice === 'all';
-  if (!voiceAllowed) stopTalk();
+  // 視聴者の声。話し方が変わったら、今の話し方の送り方を止める(話している最中でも)
+  const nextVoice = normalizeVoice(settings.voice);
+  if (nextVoice !== voiceMode) {
+    if (nextVoice !== 'ptt') stopTalk();
+    if (nextVoice !== 'open') voiceSender.stopOpen();
+    voiceMode = nextVoice;
+    // 話せば届くへ切り替わった: 許可済みならそのまま開く(まだなら、ボタンかARで見るを押したとき)
+    maybeOpenMic();
+  }
   refreshTalkButtons();
   // 止めている間は送るのも見るのもできない。入力欄もコメント欄も出さず、表示中のものも消す
   document.body.classList.toggle('chat-off', !chatAllowed);
@@ -1220,6 +1361,7 @@ function connectPresence(): void {
         voiceTicketReady = true;
         talkAnnounced = false;
         refreshTalkButtons();
+        maybeOpenMic();
       } else if (data.type === 'stage' && data.stage) {
         applyStageState(data.stage);
       } else if (data.type === 'settings' && data.settings) {

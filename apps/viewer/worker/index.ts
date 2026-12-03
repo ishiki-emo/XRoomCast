@@ -1015,17 +1015,26 @@ interface RoomSettings {
   /** 視聴者の気配の公開範囲 */
   peerMode: PeerMode;
   /**
-   * 視聴者の声(押している間だけ話す。届け先は配信者だけ)。
-   * - all: 誰でも話せる(既定)
+   * 視聴者の声(届け先は配信者だけ)。
+   * - ptt: 押している間だけ話す(既定。配信向け)
+   * - open: 話せばそのまま届く(現地体験向け。視聴者の端末が声を検出したときだけ送る)
    * - off: 受け付けない
+   * どちらで話すかは視聴者の端末の振る舞いの違いで、サーバー側の関所は ptt と open で同じ
    * 許可制を足すときは、ここに 'approved' のような値を加え、`voiceAllowed()` で
    * 「許可された接続か」を見るだけで済むようにしてある(送出の窓口はそこ1つ)
    */
   voice: VoiceMode;
 }
 
-type VoiceMode = 'all' | 'off';
-const DEFAULT_VOICE_MODE: VoiceMode = 'all';
+type VoiceMode = 'ptt' | 'open' | 'off';
+const DEFAULT_VOICE_MODE: VoiceMode = 'ptt';
+
+/** 声の設定を読む。'all' は「押して話す」しか無かった頃の値で、ptt と同じ意味 */
+function parseVoiceMode(value: unknown): VoiceMode | undefined {
+  if (value === 'ptt' || value === 'open' || value === 'off') return value;
+  if (value === 'all') return 'ptt';
+  return undefined;
+}
 
 /** 上限の上限。設定ミスで青天井にならないよう、受け付ける値自体を制限する */
 const MAX_CAPACITY = 10000;
@@ -1056,7 +1065,8 @@ function mergeSettings(current: RoomSettings, patch: Record<string, unknown>): R
     next.peerMode = patch.peerMode;
   }
   if (typeof patch.stopped === 'boolean') next.stopped = patch.stopped;
-  if (patch.voice === 'all' || patch.voice === 'off') next.voice = patch.voice;
+  const voice = parseVoiceMode(patch.voice);
+  if (voice) next.voice = voice;
   return next;
 }
 
@@ -1528,7 +1538,7 @@ export class Presence extends DurableObject<Env> {
   private async voiceAllowed(socket: WebSocket): Promise<boolean> {
     const attachment = (socket.deserializeAttachment() ?? {}) as SocketAttachment;
     if (attachment.role === 'broadcaster') return false;
-    return (await this.settings()).voice === 'all';
+    return (await this.settings()).voice !== 'off';
   }
 
   private voiceEntry(attachment: SocketAttachment): ViewerVoiceEntry | null {
@@ -1794,7 +1804,8 @@ export class Presence extends DurableObject<Env> {
       // viewerVoice は未実装の頃に置いていた枠(常に false で保存されている)。
       // 意味を持たないので読み捨て、既定(全員話せる)に落とす
       const { viewerVoice: _legacy, ...rest } = stored;
-      return { ...defaultSettings(this.env), ...rest, ...operator };
+      const merged = { ...defaultSettings(this.env), ...rest, ...operator };
+      return { ...merged, voice: parseVoiceMode(merged.voice) ?? DEFAULT_VOICE_MODE };
     }
     const legacyPeerMode = await this.ctx.storage.get<PeerMode>(PEER_MODE_KEY);
     const base = { ...defaultSettings(this.env), ...operator };

@@ -359,6 +359,19 @@ export class SpatialPanel implements ArPanel {
     }
   }
 
+  /**
+   * ボタンの文字や振る舞い(hold/action)を差し替える(同じ value のボタン)。
+   * 押したままの hold ボタンを hold でなくするときは、先に離した扱いにする
+   */
+  setOption(value: string, patch: Partial<Omit<PanelOption, 'value'>>): void {
+    const index = this.buttons.findIndex((b) => b.section >= 0 && b.option.value === value);
+    const button = this.buttons[index];
+    if (!button) return;
+    if (index === this.held && patch.hold === false) this.release();
+    Object.assign(button.option, patch);
+    this.redraw();
+  }
+
   /** セクション見出しを差し替える(現在値を見出しに出したいとき用) */
   setSectionTitle(index: number, title: string): void {
     const section = this.spec.sections[index];

@@ -14,6 +14,7 @@
  */
 import { ViewerVoiceReceiver, type AuthProvider } from '@xroomcast/sync';
 import { peerColorCss } from '@xroomcast/viewer-core';
+import { normalizeVoice, type RoomSettings } from './config';
 
 export interface ViewerVoiceMessage {
   type?: string;
@@ -28,7 +29,7 @@ export interface ViewerVoiceConsoleHandle {
   /** presence のメッセージ(viewerVoices / viewerVoice / viewerVoiceLeft)を渡す。扱ったら true */
   handleMessage(data: ViewerVoiceMessage): boolean;
   /** ルーム設定の声の受け付け(止めている間は鳴らさない) */
-  setRoomVoice(mode: 'all' | 'off' | undefined): void;
+  setRoomVoice(mode: RoomSettings['voice']): void;
   /** presence が切れた(繋がり直すと一覧が届き直す) */
   reset(): void;
   /** 全部ミュートの切り替え(VRのパネルから) */
@@ -68,7 +69,7 @@ export function setupViewerVoiceConsole(options: {
   } catch {
     // 覚えられないだけ
   }
-  let roomVoice: 'all' | 'off' | undefined = 'all';
+  let roomVoice = normalizeVoice('ptt');
   /** 自動再生に断られた要素(次にページを触ったときに鳴らし直す) */
   const blocked = new Set<HTMLAudioElement>();
   let lastError = '';
@@ -201,7 +202,7 @@ export function setupViewerVoiceConsole(options: {
     muteAllButton.classList.toggle('danger', allMuted);
 
     let summary: string;
-    if (roomVoice !== 'all') {
+    if (roomVoice === 'off') {
       summary = '視聴者の声は受け付けていません(ルーム設定)';
     } else if (talking.length > 0) {
       summary = `🎙 話している: ${talking.map((e) => label(e.id)).join('、')}`;
@@ -210,13 +211,13 @@ export function setupViewerVoiceConsole(options: {
     } else {
       summary = 'まだ誰も話していません';
     }
-    if (allMuted && roomVoice === 'all') summary += ' ・全部ミュート中';
+    if (allMuted && roomVoice !== 'off') summary += ' ・全部ミュート中';
     const text = blocked.size > 0 ? `${summary}\n🔈 ページのどこかを押すと視聴者の声が鳴ります` : summary;
     statusEl.textContent = lastError ? `${text}\n${lastError}` : text;
     statusEl.classList.toggle('live', talking.length > 0 && !allMuted);
 
     const vrText =
-      roomVoice !== 'all'
+      roomVoice === 'off'
         ? '視聴者の声: 受け付けていません'
         : talking.length > 0
           ? `視聴者の声: 🎙 ${talking.length}人が話し中`
@@ -273,7 +274,7 @@ export function setupViewerVoiceConsole(options: {
       return false;
     },
     setRoomVoice(mode) {
-      roomVoice = mode;
+      roomVoice = normalizeVoice(mode);
       for (const entry of entries.values()) applyMute(entry);
       render();
     },
