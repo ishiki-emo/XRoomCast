@@ -207,6 +207,66 @@
         border-color: #3a5f3a;
         color: #8fa;
       }
+      /* 配信者に話すボタン(ステージ左下)。押している間だけ声が配信者に届く */
+      #talk-button,
+      #ar-talk {
+        user-select: none;
+        -webkit-user-select: none;
+        -webkit-touch-callout: none;
+        touch-action: none;
+        -webkit-tap-highlight-color: transparent;
+        cursor: pointer;
+      }
+      #talk-button {
+        position: absolute;
+        bottom: 12px;
+        left: 12px;
+        z-index: 6;
+        padding: 8px 16px;
+        border: 1px solid #555;
+        border-radius: 20px;
+        background: rgba(0, 0, 0, 0.6);
+        color: #fff;
+        font-size: 13px;
+      }
+      #talk-button[hidden],
+      #ar-talk[hidden] {
+        display: none;
+      }
+      #talk-button.talking,
+      #ar-talk.talking {
+        background: #c2334d;
+        border-color: #ff8aa0;
+        color: #fff;
+        box-shadow: 0 0 0 4px rgba(255, 90, 120, 0.35);
+      }
+      #talk-button.preparing,
+      #ar-talk.preparing {
+        border-color: #ffd27a;
+        color: #ffd27a;
+      }
+      /* スマホAR: 親指で押しやすい左下に置く(シャッターは中央、アバターを触る面は避ける) */
+      #ar-talk {
+        position: absolute;
+        bottom: calc(env(safe-area-inset-bottom, 0px) + 34px);
+        left: 14px;
+        z-index: 3;
+        pointer-events: auto;
+        width: 64px;
+        height: 64px;
+        padding: 0;
+        border: 2px solid rgba(255, 255, 255, 0.6);
+        border-radius: 50%;
+        background: rgba(0, 0, 0, 0.55);
+        color: #fff;
+        font-size: 11px;
+        line-height: 1.2;
+      }
+      #ar-talk .ar-talk-icon {
+        display: block;
+        font-size: 22px;
+      }
+
       /* ARボタン(ステージ右下)とARオーバーレイ */
       #ar-button {
         position: absolute;
@@ -592,6 +652,8 @@
         <div id="chat-log"></div>
         <button id="audio-button" hidden>🔇 タップで音声ON</button>
         <button id="ar-button" hidden>📱 ARで見る</button>
+        <!-- 押している間だけ、声が配信者に届く(ほかの視聴者には届かない) -->
+        <button id="talk-button" hidden title="押している間だけ、配信者に声が届きます(ほかの視聴者には届きません)">🎙 押して話す</button>
         <div id="offline-overlay" hidden>
           <div class="badge">⏸ 配信は停止中です</div>
           <div class="hint">配信が始まると自動で動き出します</div>
@@ -605,6 +667,7 @@
       <section id="page-desc">
         <h2>操作</h2>
         <p>ドラッグで回転、ホイール/ピンチでズーム、右ドラッグ(2本指ドラッグ)で移動できます。</p>
+        <p>「🎙 押して話す」(PCはスペースキーでも)を押している間だけ、配信者に声が届きます。ほかの視聴者には聞こえません。会場ではイヤホンをお使いください。</p>
         <h2>これはなに?</h2>
         <p>
           Webカメラのトラッキング(VSeeFace)をポーズデータとしてCloudflare Realtime
@@ -694,6 +757,8 @@
         </div>
         <button class="ar-chip" id="ar-nudge-done">完了</button>
       </div>
+      <!-- 押している間だけ配信者に声が届く(撮影モードでは隠れる) -->
+      <button id="ar-talk" hidden aria-label="押している間だけ配信者に話す"><span class="ar-talk-icon">🎙</span>話す</button>
       <!-- 撮影モードへ入るシャッター(写真そのものは端末のスクリーンショットで撮る) -->
       <button id="ar-photo-open" aria-label="撮影モード(画面のボタンを隠す)"></button>
       <!-- 撮影モード中だけ出る、全面の透明な層。触ると元に戻る -->

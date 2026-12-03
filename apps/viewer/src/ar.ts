@@ -146,6 +146,8 @@ export class ArController {
     { panel: null, index: -1, distance: 0 },
     { panel: null, index: -1, distance: 0 },
   ];
+  /** 各手がトリガーで押したパネル(離したときに release を伝える。押している間だけ効くボタン用) */
+  private readonly pressedPanel: (ArPanel | null)[] = [null, null];
   /** アバター片手つかみ: グリップ座標系でのroomSpaceのオフセット */
   private readonly grabOffset = new THREE.Matrix4();
   private grabHand = -1;
@@ -243,6 +245,7 @@ export class ArController {
       this.controllers[i]!.addEventListener('squeezestart', () => this.onSqueezeStart(i));
       this.controllers[i]!.addEventListener('squeezeend', () => this.onSqueezeEnd(i));
       this.controllers[i]!.addEventListener('selectstart', () => this.onSelectStart(i));
+      this.controllers[i]!.addEventListener('selectend', () => this.onSelectEnd(i));
       this.scene.add(this.controllers[i]!);
     }
 
@@ -729,12 +732,25 @@ export class ArController {
     if (!this.session) return;
     const hit = this.rayHit[index];
     if (hit.panel) {
-      if (hit.index >= 0) hit.panel.activate(hit.index);
+      if (hit.index >= 0) {
+        hit.panel.activate(hit.index);
+        this.pressedPanel[index] = hit.panel;
+      }
       // パネル操作はアバター設置に波及させない。設置はこの selectstart でしか行わず、
       // 指を離したときの select は設置にも音声のON/OFFにも使わない(onXrGesture 参照)
       return;
     }
     this.place();
+  }
+
+  /**
+   * トリガー/ピンチを離した。押したパネルへ伝える(視聴者の「話す」は押している間だけ効く)。
+   * レイがボタンから外れていても、押した手を離した時点で止める
+   */
+  private onSelectEnd(index: number): void {
+    const panel = this.pressedPanel[index];
+    this.pressedPanel[index] = null;
+    panel?.release?.();
   }
 
   private onSqueezeStart(index: number): void {
@@ -1052,6 +1068,8 @@ export class ArController {
     this.grabHand = -1;
     this.grabbedPanel[0] = null;
     this.grabbedPanel[1] = null;
+    this.pressedPanel[0] = null;
+    this.pressedPanel[1] = null;
     if (this.boundsBox) this.boundsBox.visible = false;
     for (const panel of this.panels) panel.hide();
     for (const laser of this.lasers) laser.visible = false;

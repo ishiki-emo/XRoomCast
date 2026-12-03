@@ -63,6 +63,14 @@ export interface PreviewHandle {
   setLocalPose(source: (() => SampledFrame | null) | null): void;
   /** 鏡の口を動かすマイク音声。マイクの取得・解放に合わせて渡す(nullで口を閉じる) */
   setMicTrack(track: MediaStreamTrack | null): void;
+  /** 視聴者が話しているか(その人の気配の頭の上に印を出す) */
+  setPeerTalking(id: string, on: boolean): void;
+  /** HMD内パネルの「視聴者の声」欄の見出しと、全部ミュートの状態 */
+  setViewerVoiceLabel(text: string, allMuted: boolean): void;
+  /** 視聴者が話し始めた(HMD中なら左のコントローラを軽く震わせて知らせる) */
+  notifyViewerTalk(): void;
+  /** HMD内パネルで「視聴者の声」の鳴らす/全部ミュートを選んだとき */
+  onViewerVoiceMute: ((muted: boolean) => void) | null;
 }
 
 export type XrMode = 'ar' | 'vr';
@@ -281,6 +289,13 @@ export function setupBroadcastPreview(options: {
     },
     setMicTrack: (track) => micLipSync.setTrack(track),
     setLocalPose: (source) => (localPose = source),
+    setPeerTalking: (id, on) => peers.setTalking(id, on),
+    setViewerVoiceLabel: (text, allMuted) => {
+      panel.setSectionTitle(viewerVoiceSection, text);
+      panel.setActive(allMuted ? 'vv-off' : 'vv-on');
+    },
+    notifyViewerTalk: () => pulseLeft(0.25, 40),
+    onViewerVoiceMute: null,
   };
 
   const panelSections: PanelSection[] = [
@@ -435,6 +450,18 @@ export function setupBroadcastPreview(options: {
         onSelect: () => handle.onMicToggle?.(),
       },
       {
+        // 視聴者が押している間だけ届く声。見出しに「いま何人が話しているか」を出す
+        title: '視聴者の声',
+        tab: '配信',
+        columns: 2,
+        options: [
+          { label: '鳴らす', value: 'vv-on' },
+          { label: '全部ミュート', value: 'vv-off' },
+        ],
+        initial: 'vv-on',
+        onSelect: (value) => handle.onViewerVoiceMute?.(value === 'vv-off'),
+      },
+      {
         // VRに入るのと配信は別。入ったあと、ここで始める(入った瞬間から映らないように)
         title: '配信',
         tab: '配信',
@@ -456,6 +483,7 @@ export function setupBroadcastPreview(options: {
       },
   ];
   const wristSection = panelSections.findIndex((section) => section.title === '手首');
+  const viewerVoiceSection = panelSections.findIndex((section) => section.title === '視聴者の声');
   const avatarSection = panelSections.findIndex((section) => section.title === 'アバター');
   const heightSection = panelSections.findIndex((section) => section.title === '身長');
   const eyeSection = panelSections.findIndex((section) => section.title === '目線');

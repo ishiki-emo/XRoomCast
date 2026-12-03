@@ -21,6 +21,12 @@ const BASE_REF_DISTANCE = 1.2;
 /** 距離減衰の強さ。1より小さいと遠くでも聞こえやすい */
 const ROLLOFF_FACTOR = 0.6;
 const MAX_DISTANCE = 40;
+/**
+ * 視聴者が話している間(押している間)の配信者の声の大きさ。端末のスピーカーから出る
+ * 配信者の声をマイクが拾い返し、配信者に自分の声が遅れて聞こえるのを抑える
+ * (エコー除去が効かない端末への保険。イヤホンなら影響は無い)
+ */
+const DUCK_GAIN = 0.3;
 
 /**
  * 空間オーディオが使えるか。
@@ -106,6 +112,7 @@ export class SpatialAudio {
   readonly spatialSupported = isSpatialAudioSupported();
   private spatial = true;
   private muted = true;
+  private ducked = false;
   private avatarScale = 1;
   private readonly scene: THREE.Scene;
   /** 席番号 → 音源 */
@@ -252,6 +259,13 @@ export class SpatialAudio {
     this.applyRoutingAll();
   }
 
+  /** 視聴者自身が話している間、配信者の声を絞る(拾い返しの抑制) */
+  setDucked(on: boolean): void {
+    if (on === this.ducked) return;
+    this.ducked = on;
+    this.applyRoutingAll();
+  }
+
   setSpatial(on: boolean): void {
     this.spatial = on;
     this.applyRoutingAll();
@@ -283,7 +297,10 @@ export class SpatialAudio {
     const audible = source.hasTrack && !this.muted;
     // 使えない端末では空間ONでも通常再生へ回す(黙って無音にしない)
     const spatial = this.spatial && this.spatialSupported;
-    source.positional.setVolume(audible && spatial ? 1 : 0);
+    const gain = this.ducked ? DUCK_GAIN : 1;
+    source.positional.setVolume(audible && spatial ? gain : 0);
+    // iOS では volume を変えられない(無視される)。絞れないだけで鳴りはする
+    source.sink.volume = gain;
     // 空間ONのときは <audio> を鳴らさない(二重再生を防ぐ)。
     // ただしstreamは繋いだままにする(Chromeでは外すとWeb Audioにも流れなくなる)
     source.sink.muted = !audible || spatial;

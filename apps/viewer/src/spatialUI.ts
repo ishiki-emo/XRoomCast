@@ -21,6 +21,11 @@ export interface ArPanel {
   raycast(raycaster: THREE.Raycaster): { index: number; distance: number } | null;
   setHover(index: number): void;
   activate(index: number): void;
+  /**
+   * 押していたボタンを離した(トリガー/ピンチを離した)。押している間だけ効くボタン
+   * (視聴者の「話す」)のためのもので、普通のボタンは何もしない
+   */
+  release?(): void;
   show(position: THREE.Vector3, quaternion: THREE.Quaternion): void;
   hide(): void;
 }
@@ -30,6 +35,11 @@ export interface PanelOption {
   value: string;
   /** 選択状態を持たない実行ボタン(押しても●印は付かない) */
   action?: boolean;
+  /**
+   * 押している間だけ効くボタン。押すと onSelect、離すと onRelease が呼ばれる。
+   * 押している間は緑で光る(選択状態は持たない)
+   */
+  hold?: boolean;
 }
 
 export interface PanelSection {
@@ -41,6 +51,8 @@ export interface PanelSection {
   tab?: string;
   initial: string;
   onSelect: (value: string) => void;
+  /** hold のボタンを離したとき */
+  onRelease?: (value: string) => void;
 }
 
 export interface PanelSpec {
@@ -95,6 +107,8 @@ export class SpatialPanel implements ArPanel {
   /** セクションごとの選択値 */
   private readonly active: string[];
   private hover = -1;
+  /** 押したままの hold ボタン(無ければ -1) */
+  private held = -1;
 
   constructor(private readonly spec: PanelSpec) {
     this.active = spec.sections.map((section) => section.initial);
@@ -215,7 +229,8 @@ export class SpatialPanel implements ArPanel {
       const isActive =
         b.section < 0
           ? -1 - b.section === this.currentTab
-          : !b.option.action && b.option.value === this.active[b.section];
+          : i === this.held ||
+            (!b.option.action && !b.option.hold && b.option.value === this.active[b.section]);
       const isHover = i === this.hover;
       ctx.fillStyle = isActive ? '#3a6f4a' : isHover ? '#3a3a44' : '#2a2a32';
       roundRect(ctx, b.x, b.y, b.w, b.h, 14);
@@ -227,7 +242,7 @@ export class SpatialPanel implements ArPanel {
       }
       ctx.fillStyle = isActive ? '#bff0cf' : '#eeeeee';
       // タブは●を付けず、色だけで開いているタブを示す
-      const label = (isActive && b.section >= 0 ? '● ' : '') + b.option.label;
+      const label = (isActive && b.section >= 0 && !b.option.hold ? '● ' : '') + b.option.label;
       if (b.w < CANVAS_W - PAD * 2) {
         // 並べたボタンは幅が狭いので、文字を小さくして中央に置く
         ctx.font = '25px sans-serif';
@@ -251,6 +266,8 @@ export class SpatialPanel implements ArPanel {
   hide(): void {
     this.object.visible = false;
     this.setHover(-1);
+    // 押したまま隠れた(ARを抜けた等)。押しっぱなしで残さない
+    this.release();
   }
 
   get visible(): boolean {
@@ -290,9 +307,29 @@ export class SpatialPanel implements ArPanel {
       this.selectTab(-1 - button.section);
       return;
     }
+    if (button.option.hold) {
+      this.release();
+      this.held = index;
+      this.redraw();
+      this.spec.sections[button.section]!.onSelect(button.option.value);
+      return;
+    }
     if (!button.option.action) this.active[button.section] = button.option.value;
     this.redraw();
     this.spec.sections[button.section]!.onSelect(button.option.value);
+  }
+
+  release(): void {
+    const button = this.buttons[this.held];
+    if (!button) return;
+    this.held = -1;
+    this.redraw();
+    this.spec.sections[button.section]?.onRelease?.(button.option.value);
+  }
+
+  /** hold のボタンを押している最中か */
+  get holding(): boolean {
+    return this.held >= 0;
   }
 
   /** タブを開く */

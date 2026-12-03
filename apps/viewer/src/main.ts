@@ -24,6 +24,7 @@ import { createStage, setupScenery } from '@xroomcast/viewer-core';
 import type { Transport } from '@xroomcast/sync';
 import { WebSocketTransport } from '@xroomcast/sync';
 import { SfuTransport } from '@xroomcast/sync';
+import { ViewerVoiceSender, type ViewerVoiceState } from '@xroomcast/sync';
 
 // URLクエリの解釈は config.ts に集約している(ルーム・ロール・接続先・VRM)
 const config = readConfig();
@@ -250,6 +251,9 @@ function applyStageState(next: StageState): void {
 const AVATAR_SCALES = { life: 1, mini: 0.1 } as const;
 type AvatarSizeMode = keyof typeof AVATAR_SCALES;
 
+/** 空間パネルの「話す」欄の見出し(状態を出していないとき) */
+const TALK_PANEL_TITLE = '配信者に話す(配信者にだけ届く)';
+
 // 空間設定パネル(AR中に掴んで置ける)。HMDのようにDOMオーバーレイが
 // 使えない端末ではこれが操作手段になるので、設定は1枚にまとめる
 const settingsPanel = new SpatialPanel({
@@ -266,6 +270,15 @@ const settingsPanel = new SpatialPanel({
       columns: 2,
       initial: 'sound-off',
       onSelect: (value) => setAudioMuted(value === 'sound-off'),
+    },
+    {
+      // 視聴者の声。トリガー/ピンチを押している間だけ配信者に届く(離すと止まる)。
+      // 見出しに状態(準備中・話している・使えない理由)を出す(HMDでは画面の案内が見えないため)
+      title: TALK_PANEL_TITLE,
+      options: [{ label: '🎙 押している間 話す', value: 'talk', hold: true }],
+      initial: '',
+      onSelect: () => startTalk(),
+      onRelease: () => stopTalk(),
     },
     {
       title: 'アバター',
@@ -772,6 +785,156 @@ function setPeersVisible(on: boolean): void {
 }
 setPeersVisible(peers.isEnabled);
 
+// ---- 視聴者の声(押している間だけ配信者に話す。ほかの視聴者には届かない) ----
+const talkButton = document.getElementById('talk-button') as HTMLButtonElement;
+const arTalkButton = document.getElementById('ar-talk') as HTMLButtonElement;
+const talkPanelSection = 1; // settingsPanel の2番目の欄
+const voiceSender = new ViewerVoiceSender(location.origin, config.room, auth);
+/** ルーム設定で声を受け付けているか(古いサーバーは設定を持たないので使えない扱い) */
+let voiceAllowed = false;
+/** presence から引換券が届いているか(声を公開するのに要る) */
+let voiceTicketReady = false;
+/** presence へ「話している」と伝えたか(離したときに必ず取り消すため) */
+let talkAnnounced = false;
+/**
+ * マイクの許可の状態。HMDのAR中は許可の確認がARの裏に隠れて押せないので、
+ * 許可がまだならAR中には求めず、ARの外で一度押してもらう
+ */
+let micPermission: PermissionState | 'unknown' = 'unknown';
+void navigator.permissions
+  ?.query({ name: 'microphone' as PermissionName })
+  .then((status) => {
+    micPermission = status.state;
+    status.addEventListener('change', () => (micPermission = status.state));
+  })
+  .catch(() => {});
+
+function announceTalk(on: boolean): void {
+  if (on === talkAnnounced) return;
+  if (presenceWs?.readyState !== WebSocket.OPEN) {
+    talkAnnounced = false;
+    return;
+  }
+  presenceWs.send(JSON.stringify({ type: 'talk', on }));
+  talkAnnounced = on;
+}
+
+function refreshTalkButtons(): void {
+  const usable = voiceAllowed && voiceTicketReady;
+  talkButton.hidden = !usable;
+  arTalkButton.hidden = !usable;
+  if (!usable) settingsPanel.setSectionTitle(talkPanelSection, `${TALK_PANEL_TITLE}: 使えません`);
+}
+
+/** 押した。どの入口(2D画面・スマホAR・HMDのパネル・スペースキー)からもここへ来る */
+function startTalk(): void {
+  if (!voiceAllowed || !voiceTicketReady) {
+    const reason = !voiceAllowed
+      ? 'このルームでは視聴者の声を受け付けていません'
+      : 'サーバーとの接続を待っています';
+    settingsPanel.setSectionTitle(talkPanelSection, reason);
+    arController.showHint(reason);
+    settingsPanel.release();
+    return;
+  }
+  if (arController.isPresenting && arController.deviceKind === 'hmd' && micPermission !== 'granted') {
+    // 許可の確認がARの裏に出て押せないため、ここでは求めない
+    const message = 'ARを出て「🎙 押して話す」を一度押し、マイクを許可してから戻ってください';
+    settingsPanel.setSectionTitle(talkPanelSection, message);
+    settingsPanel.release();
+    return;
+  }
+  voiceSender.press();
+}
+
+function stopTalk(): void {
+  voiceSender.release();
+}
+
+voiceSender.onState = (state: ViewerVoiceState, message?: string) => {
+  const talking = state === 'talking';
+  // 声が流れた=マイクは許可済み(許可の状態を問い合わせられないブラウザでも、以後はAR中に話せる)
+  if (talking) micPermission = 'granted';
+  announceTalk(talking);
+  // 端末のスピーカーから出る配信者の声をマイクが拾い返さないよう、話している間は絞る
+  spatialAudio.setDucked(talking);
+  for (const button of [talkButton, arTalkButton]) {
+    button.classList.toggle('talking', talking);
+    button.classList.toggle('preparing', state === 'preparing');
+  }
+  talkButton.textContent =
+    state === 'talking' ? '🎙 話しています…' : state === 'preparing' ? '🎙 準備中…' : '🎙 押して話す';
+  const title =
+    state === 'talking'
+      ? '🎙 話しています(配信者にだけ届いています)'
+      : state === 'preparing'
+        ? '🎙 マイクと接続を準備中…'
+        : state === 'error'
+          ? (message ?? '声を送れませんでした')
+          : TALK_PANEL_TITLE;
+  settingsPanel.setSectionTitle(talkPanelSection, title);
+  if (state === 'error') {
+    setStatus(message ?? '声を送れませんでした', true);
+    arController.showHint(message ?? '声を送れませんでした');
+    // 失敗したら押していない状態へ戻す(パネルの緑も消す)
+    settingsPanel.release();
+  } else if (state === 'talking') {
+    arController.showHint('話しています(配信者にだけ届いています)');
+  }
+};
+
+/** DOMのボタンを「押している間だけ」にする(ポインタを捕まえて、外へずれても離すまで続ける) */
+function bindHoldToTalk(button: HTMLButtonElement): void {
+  // スマホARで、このボタンのタップがXRのselect(=アバターの設置)にならないようにする
+  button.addEventListener('beforexrselect', (event) => event.preventDefault());
+  button.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    try {
+      button.setPointerCapture(event.pointerId);
+    } catch {
+      // 捕まえられなくても、離したときの処理で止まる
+    }
+    startTalk();
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) {
+    button.addEventListener(type, () => stopTalk());
+  }
+  // 長押しでメニューや文字選択が出ないようにする
+  button.addEventListener('contextmenu', (event) => event.preventDefault());
+}
+bindHoldToTalk(talkButton);
+bindHoldToTalk(arTalkButton);
+
+// PC: スペースキーを押している間も話せる(入力欄に文字を打っているときは除く)
+let spaceHeld = false;
+window.addEventListener('keydown', (event) => {
+  if (event.code !== 'Space' || event.repeat || talkButton.hidden) return;
+  const target = event.target as HTMLElement | null;
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+    return;
+  }
+  event.preventDefault();
+  spaceHeld = true;
+  startTalk();
+});
+window.addEventListener('keyup', (event) => {
+  if (event.code !== 'Space' || !spaceHeld) return;
+  spaceHeld = false;
+  stopTalk();
+});
+// タブを離れた・閉じたら必ず止める(押しっぱなしのまま流し続けない)
+window.addEventListener('blur', () => {
+  if (spaceHeld) {
+    spaceHeld = false;
+    stopTalk();
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') stopTalk();
+});
+window.addEventListener('pagehide', () => voiceSender.close());
+refreshTalkButtons();
+
 // ---- 同接カウント+匿名コメント(Worker上のDurable Object) ----
 const chatLog = document.getElementById('chat-log') as HTMLDivElement;
 const chatInput = document.getElementById('chat-input') as HTMLInputElement;
@@ -832,6 +995,8 @@ interface PresenceMessage extends PeerState {
   settings?: RoomSettings;
   /** type==='admission': 入室証 */
   token?: string;
+  /** type==='voiceTicket': 視聴者の声の引換券(自分にだけ届く) */
+  ticket?: string;
   /** type==='stage': 配信者が決めたステージ */
   stage?: StageState;
 }
@@ -856,6 +1021,10 @@ function applyPeerMode(mode: string | undefined): void {
 function applyRoomSettings(settings: RoomSettings): void {
   applyPeerMode(settings.peerMode);
   chatAllowed = settings.chat;
+  // 視聴者の声。止められたら話している最中でも止める
+  voiceAllowed = settings.voice === 'all';
+  if (!voiceAllowed) stopTalk();
+  refreshTalkButtons();
   // 止めている間は送るのも見るのもできない。入力欄もコメント欄も出さず、表示中のものも消す
   document.body.classList.toggle('chat-off', !chatAllowed);
   spatialChat.setEnabled(chatAllowed);
@@ -1044,6 +1213,13 @@ function connectPresence(): void {
         // 入室が許された証明。満員のルームでもSFUを使えるようにする
         admissionToken = data.token;
         if (liveTransport instanceof SfuTransport) liveTransport.setAdmission(admissionToken);
+        voiceSender.setAdmission(admissionToken);
+      } else if (data.type === 'voiceTicket' && typeof data.ticket === 'string') {
+        // 視聴者の声の引換券。繋ぎ直すと変わるので、そのたびに渡し直す
+        voiceSender.setTicket(data.ticket);
+        voiceTicketReady = true;
+        talkAnnounced = false;
+        refreshTalkButtons();
       } else if (data.type === 'stage' && data.stage) {
         applyStageState(data.stage);
       } else if (data.type === 'settings' && data.settings) {
@@ -1061,6 +1237,11 @@ function connectPresence(): void {
     presenceWs = null;
     presenceCount = null;
     setChatEnabled(false);
+    // 接続が切れると声の結び付けも切れる。繋ぎ直して新しい引換券が届くまで話せない
+    voiceTicketReady = false;
+    talkAnnounced = false;
+    stopTalk();
+    refreshTalkButtons();
     window.setTimeout(connectPresence, 5000 + Math.random() * 3000);
   };
 }

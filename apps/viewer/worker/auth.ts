@@ -53,12 +53,14 @@ export interface AuthEnv extends AccessEnv {
 /**
  * 認可を求める操作の種別。
  * - viewer     : 視聴(ポーズ・音声の購読、同接・コメント)
+ * - voice      : 視聴者の声の送出(届け先は配信者だけ)。既定は視聴と同じ条件。
+ *                ルーム設定(全員/受け付けない)と入室の確認は呼び出し側が別に行う
  * - broadcaster: 配信の操作(トラック公開、アバターの切り替え・アップロード、公開範囲)
  * - publisher  : パブリッシャーのセッション登録(ブリッジまたは配信者)
  * - vrm        : R2のVRM本体の取得
  * - admin      : 運営者の管理画面(全ルームの一覧・ファイル削除・コメント機能の許可)
  */
-export type AuthScope = 'viewer' | 'broadcaster' | 'publisher' | 'vrm' | 'admin';
+export type AuthScope = 'viewer' | 'voice' | 'broadcaster' | 'publisher' | 'vrm' | 'admin';
 
 export interface AuthResult {
   ok: boolean;
@@ -210,7 +212,8 @@ export async function authorize(
     return (await isBroadcaster(env, request, url, room, generation)) ? OK : DENIED;
   }
 
-  // scope === 'viewer'
+  // scope === 'viewer' | 'voice'
+  // 声は「見られる人なら話せる」を既定にしている。会員だけに話させる等はここで分ける
   const requireToken = ctx.requireViewerToken ?? env.REQUIRE_VIEWER_TOKEN === '1';
   if (!requireToken) return OK; // 匿名視聴
   // 配信者は当然視聴もできる(配信者コンソールのプレビューがこの経路を通る)

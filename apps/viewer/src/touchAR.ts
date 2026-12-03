@@ -151,6 +151,8 @@ export class TouchAR {
       const hit = panel.raycast(this.raycaster);
       if (hit && hit.index >= 0) {
         panel.activate(hit.index);
+        // タップは押して離すまでが一度に来る。押している間だけ効くボタンを押しっぱなしで残さない
+        panel.release?.();
         return;
       }
       if (hit) return; // パネル面のタップは何もしない

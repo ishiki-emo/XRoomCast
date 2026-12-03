@@ -43,6 +43,12 @@ interface Env extends AuthEnv {
 
 const API_BASE = 'https://rtc.live.cloudflare.com/v1/apps';
 const DATA_CHANNEL_NAME = 'pose';
+/**
+ * 視聴者の声のトラック名。SFUの購読(tracks/new の remote)はこの接頭辞のトラックを
+ * **配信者キーを持つ人にしか許さない**(他の視聴者が聞けないようにする要)。
+ * 名前はサーバーが付けるので、視聴者が自分で選ぶことはない
+ */
+const VIEWER_VOICE_PREFIX = 'vv-';
 /** ブリッジのハートビート(5分間隔)がこの時間途絶えたらパブリッシャー不在とみなす */
 const PUBLISHER_FRESH_MS = 15 * 60 * 1000;
 
@@ -351,6 +357,66 @@ async function handleAudioPublisherUpdate(request: Request, env: Env, room: stri
   return json(200, { ok: true, slot, cleared: audio === null });
 }
 
+/**
+ * 視聴者の声のトラックを公開する。
+ *
+ * ここへ来るまでに handleSfuApi が視聴の認可と「満員・停止中」(入室証つきなら満員でも可)を
+ * 済ませている。ここでは声の認可(auth.ts の 'voice')と、ルーム設定・接続の確認を足す。
+ * トラック名はサーバーが付ける(`vv-` で始まり、配信者しか購読できない)。
+ * セッションの作成とトラックの公開をまとめて行い、answer を返す(往復を1回に減らす)
+ */
+async function handleViewerVoicePublish(
+  request: Request,
+  env: Env,
+  url: URL,
+  room: string,
+): Promise<Response> {
+  const guard = await readRoomGuard(env, room);
+  const voice = await authorize(env, request, url, {
+    scope: 'voice',
+    room,
+    requireViewerToken: guard.access === undefined ? undefined : guard.access === 'invite',
+    generation: await roomGeneration(env, room),
+  });
+  if (!voice.ok) return json(403, { error: 'forbidden(声を送る権限がありません)' });
+  if (!env.CF_REALTIME_APP_ID || !env.CF_REALTIME_APP_SECRET) {
+    return json(503, { error: 'SFU未設定(WorkerにCF_REALTIME_*のsecretを設定してください)' });
+  }
+
+  const body = (await request.json()) as { sdp?: string; mid?: string };
+  if (!body.sdp || typeof body.mid !== 'string') return json(400, { error: 'sdp / mid がありません' });
+  // 引換券はクエリで運ぶ(認可の資格情報と同じく、ヘッダを付けられない経路にも揃える)
+  const ticket = url.searchParams.get('vt') ?? '';
+
+  const stub = env.PRESENCE.get(env.PRESENCE.idFromName(room));
+  const check = await stub.fetch('https://presence.internal/voice-check', {
+    method: 'POST',
+    body: JSON.stringify({ ticket }),
+  });
+  if (!check.ok) {
+    const data = (await check.json().catch(() => ({}))) as { error?: string };
+    return json(check.status === 404 ? 409 : 403, { error: data.error ?? '声を送れません' });
+  }
+
+  const trackName = `${VIEWER_VOICE_PREFIX}${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
+  const session = await cfApi(env, '/sessions/new', undefined);
+  const sessionId = String(session.sessionId);
+  const result = await cfApi(env, `/sessions/${sessionId}/tracks/new`, {
+    sessionDescription: { type: 'offer', sdp: String(body.sdp) },
+    tracks: [{ location: 'local', mid: body.mid, trackName }],
+  });
+  const answer = result.sessionDescription as { sdp?: string } | undefined;
+  if (!answer?.sdp) return json(502, { error: 'SFUからanswerが返りませんでした' });
+
+  const registered = await stub.fetch('https://presence.internal/voice-register', {
+    method: 'POST',
+    body: JSON.stringify({ ticket, sessionId, trackName }),
+  });
+  // 公開の途中で退室した(接続が切れた)。配信者には知らされないので鳴ることはない
+  if (!registered.ok) return json(409, { error: '接続が切れました(ページを開き直してください)' });
+  return json(200, { sessionId, trackName, sdp: answer.sdp });
+}
+
 async function handleSfuApi(request: Request, env: Env, url: URL): Promise<Response> {
   const sfuConfigured = Boolean(env.CF_REALTIME_APP_ID && env.CF_REALTIME_APP_SECRET);
   const room = normalizeRoom(url.searchParams.get('room'));
@@ -501,12 +567,17 @@ async function handleSfuApi(request: Request, env: Env, url: URL): Promise<Respo
     return json(200, { sessionId: session.sessionId, sdp: desc?.sdp ?? null });
   }
 
+  // 視聴者の声の公開(押している間だけ話す。届け先は配信者だけ)
+  if (request.method === 'POST' && url.pathname === '/api/sfu/voice/publish') {
+    return handleViewerVoicePublish(request, env, url, room);
+  }
+
   // トラックの公開(local)/購読(remote)。localの公開はBROADCAST_KEY必須
   if (request.method === 'POST' && url.pathname === '/api/sfu/tracks/new') {
     const body = (await request.json()) as {
       sessionId?: string;
       sessionDescription?: { type: string; sdp: string };
-      tracks?: { location?: string }[];
+      tracks?: { location?: string; trackName?: string }[];
     };
     if (!body.sessionId || !Array.isArray(body.tracks)) {
       return json(400, { error: 'sessionId / tracks がありません' });
@@ -514,6 +585,16 @@ async function handleSfuApi(request: Request, env: Env, url: URL): Promise<Respo
     const publishesLocal = body.tracks.some((t) => t.location === 'local');
     if (publishesLocal && !(await allows(env, request, url, 'broadcaster', room))) {
       return json(403, { error: 'forbidden(トラック公開には配信者キーが必要です)' });
+    }
+    /**
+     * 視聴者の声を聞けるのは配信者だけ。**他の視聴者が購読できないことの要はここ。**
+     * セッションIDとトラック名は配信者にしか知らせていないが、それに頼らず名前で塞ぐ
+     */
+    const listensToViewer = body.tracks.some(
+      (t) => typeof t.trackName === 'string' && t.trackName.startsWith(VIEWER_VOICE_PREFIX),
+    );
+    if (listensToViewer && !(await allows(env, request, url, 'broadcaster', room))) {
+      return json(403, { error: 'forbidden(視聴者の声は配信者だけが聞けます)' });
     }
     const payload: Record<string, unknown> = { tracks: body.tracks };
     if (body.sessionDescription) payload.sessionDescription = body.sessionDescription;
@@ -934,11 +1015,17 @@ interface RoomSettings {
   /** 視聴者の気配の公開範囲 */
   peerMode: PeerMode;
   /**
-   * 視聴者の発話(プッシュトゥトーク)。**まだ未実装なので常に false。**
-   * 設定の枠だけ先に用意しておき、実装時はここを立てるだけで済むようにする
+   * 視聴者の声(押している間だけ話す。届け先は配信者だけ)。
+   * - all: 誰でも話せる(既定)
+   * - off: 受け付けない
+   * 許可制を足すときは、ここに 'approved' のような値を加え、`voiceAllowed()` で
+   * 「許可された接続か」を見るだけで済むようにしてある(送出の窓口はそこ1つ)
    */
-  viewerVoice: boolean;
+  voice: VoiceMode;
 }
+
+type VoiceMode = 'all' | 'off';
+const DEFAULT_VOICE_MODE: VoiceMode = 'all';
 
 /** 上限の上限。設定ミスで青天井にならないよう、受け付ける値自体を制限する */
 const MAX_CAPACITY = 10000;
@@ -952,7 +1039,7 @@ function defaultSettings(env: Env): RoomSettings {
     capacity: null,
     stopped: false,
     peerMode: DEFAULT_PEER_MODE,
-    viewerVoice: false,
+    voice: DEFAULT_VOICE_MODE,
   };
 }
 
@@ -969,7 +1056,7 @@ function mergeSettings(current: RoomSettings, patch: Record<string, unknown>): R
     next.peerMode = patch.peerMode;
   }
   if (typeof patch.stopped === 'boolean') next.stopped = patch.stopped;
-  if (typeof patch.viewerVoice === 'boolean') next.viewerVoice = patch.viewerVoice;
+  if (patch.voice === 'all' || patch.voice === 'off') next.voice = patch.voice;
   return next;
 }
 
@@ -997,6 +1084,35 @@ interface RoomGuard {
 
 async function readRoomGuard(env: Env, room: string): Promise<RoomGuard> {
   return (await env.SFU_STATE.get<RoomGuard>(settingsKey(room), 'json')) ?? {};
+}
+
+/**
+ * 接続ごとの記録(WebSocketのattachment。ハイバネーションから復帰しても残る)。
+ * id・role・userId はWorker本体が検証済みの値で、クライアントは書き換えられない
+ */
+interface SocketAttachment {
+  id?: string;
+  role?: 'broadcaster' | 'viewer';
+  userId?: string;
+  lastChatAt?: number;
+  /**
+   * 視聴者の声の引換券。この接続にだけ送る乱数で、声のトラックを公開するAPIへ
+   * 添えてもらう。トラックを「どの接続のものか」に結び付けるのに使う
+   * (退室したら配信者の一覧から消す・話している表示をその人に出す)
+   */
+  voiceTicket?: string;
+  /** 公開済みの声のトラック。**配信者にだけ**知らせる(他の視聴者には配らない) */
+  voice?: { sessionId: string; trackName: string };
+  /** いま話しているか(押している間だけ true) */
+  talking?: boolean;
+}
+
+/** 配信者へ知らせる、視聴者の声1人ぶん */
+interface ViewerVoiceEntry {
+  id: string;
+  sessionId: string;
+  trackName: string;
+  talking: boolean;
 }
 
 /**
@@ -1253,6 +1369,44 @@ export class Presence extends DurableObject<Env> {
       return new Response(null, { status: 204 });
     }
 
+    /**
+     * 視聴者の声: 公開してよいかの確認(Worker本体が視聴の認可を済ませたうえで呼ぶ)。
+     * 引換券から接続を引き、ルーム設定が声を受け付けているかを見る
+     */
+    if (path === '/voice-check') {
+      const { ticket } = (await request.json()) as { ticket?: string };
+      const socket = this.socketByVoiceTicket(ticket);
+      if (!socket) {
+        return Response.json({ error: '接続が見つかりません(ページを開き直してください)' }, { status: 404 });
+      }
+      if (!(await this.voiceAllowed(socket))) {
+        return Response.json({ error: 'このルームでは視聴者の声を受け付けていません' }, { status: 403 });
+      }
+      return Response.json({ ok: true });
+    }
+    /**
+     * 視聴者の声: 公開したトラックを接続に結び付け、配信者へ知らせる。
+     * 同じ接続が公開し直した(マイクを入れ直した等)ときは差し替える
+     */
+    if (path === '/voice-register') {
+      const { ticket, sessionId, trackName } = (await request.json()) as {
+        ticket?: string;
+        sessionId?: string;
+        trackName?: string;
+      };
+      const socket = this.socketByVoiceTicket(ticket);
+      if (!socket || !sessionId || !trackName?.startsWith(VIEWER_VOICE_PREFIX)) {
+        return new Response('not found', { status: 404 });
+      }
+      const attachment = (socket.deserializeAttachment() ?? {}) as SocketAttachment;
+      attachment.voice = { sessionId, trackName };
+      attachment.talking = false;
+      socket.serializeAttachment(attachment);
+      const entry = this.voiceEntry(attachment);
+      if (entry) this.sendToBroadcasters({ type: 'viewerVoice', ...entry });
+      return new Response(null, { status: 204 });
+    }
+
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response('expected websocket', { status: 426 });
     }
@@ -1274,12 +1428,15 @@ export class Presence extends DurableObject<Env> {
     // ハイバネーションから復帰しても残るようattachmentへ入れる。
     // いずれもWorker本体が検証済み(クライアントは書き換えられない)
     const params = new URL(request.url).searchParams;
-    pair[1].serializeAttachment({
+    const attachment: SocketAttachment = {
       id: crypto.randomUUID().slice(0, 8),
       role: isBroadcaster ? 'broadcaster' : 'viewer',
       // 独自認証を入れた場合の利用者ID(既定の鍵方式では常に無い)
       userId: params.get('uid') ?? undefined,
-    });
+      // 配信者は話す側ではないので引換券は渡さない
+      voiceTicket: isBroadcaster ? undefined : crypto.randomUUID(),
+    };
+    pair[1].serializeAttachment(attachment);
     this.broadcastCount();
     // 満員になったらSFUの購読も断るようKVへ写す
     await this.syncGuard(settings);
@@ -1297,6 +1454,13 @@ export class Presence extends DurableObject<Env> {
     const roomName = (await this.ctx.storage.get<string>(ROOM_NAME_KEY)) ?? DEFAULT_ROOM;
     const admission = await issueAdmission(this.env, roomName);
     if (admission) pair[1].send(JSON.stringify({ type: 'admission', token: admission }));
+    // 視聴者の声の引換券(本人にだけ)。配信者には、いま声を公開している視聴者の一覧を渡す
+    if (attachment.voiceTicket) {
+      pair[1].send(JSON.stringify({ type: 'voiceTicket', ticket: attachment.voiceTicket }));
+    }
+    if (isBroadcaster) {
+      pair[1].send(JSON.stringify({ type: 'viewerVoices', voices: this.viewerVoices() }));
+    }
     // 旧クライアント向け(設定メッセージを知らない版でも気配は動く)
     pair[1].send(JSON.stringify({ type: 'peerMode', mode: settings.peerMode }));
     // 途中入室者にも現在のアバターを配る(配信者が切り替えた状態に追いつける)。
@@ -1345,6 +1509,46 @@ export class Presence extends DurableObject<Env> {
       if (Number.isFinite(slot)) avatars.set(slot, record);
     }
     return avatars;
+  }
+
+  /** 引換券から視聴者の接続を引く(配信者の接続は対象外) */
+  private socketByVoiceTicket(ticket: string | undefined): WebSocket | null {
+    if (!ticket) return null;
+    for (const socket of this.ctx.getWebSockets()) {
+      const attachment = (socket.deserializeAttachment() ?? {}) as SocketAttachment;
+      if (attachment.role !== 'broadcaster' && attachment.voiceTicket === ticket) return socket;
+    }
+    return null;
+  }
+
+  /**
+   * この接続が声を出してよいか。**判定はここ1か所。**
+   * 許可制を足すときは、ルーム設定に新しい値を加え、ここで接続ごとの許可を見る
+   */
+  private async voiceAllowed(socket: WebSocket): Promise<boolean> {
+    const attachment = (socket.deserializeAttachment() ?? {}) as SocketAttachment;
+    if (attachment.role === 'broadcaster') return false;
+    return (await this.settings()).voice === 'all';
+  }
+
+  private voiceEntry(attachment: SocketAttachment): ViewerVoiceEntry | null {
+    if (!attachment.id || !attachment.voice) return null;
+    return {
+      id: attachment.id,
+      sessionId: attachment.voice.sessionId,
+      trackName: attachment.voice.trackName,
+      talking: attachment.talking === true,
+    };
+  }
+
+  /** 声を公開している視聴者の一覧(配信者の接続時に渡す) */
+  private viewerVoices(): ViewerVoiceEntry[] {
+    const entries: ViewerVoiceEntry[] = [];
+    for (const socket of this.ctx.getWebSockets()) {
+      const entry = this.voiceEntry((socket.deserializeAttachment() ?? {}) as SocketAttachment);
+      if (entry) entries.push(entry);
+    }
+    return entries;
   }
 
   private async stage(): Promise<StageRecord> {
@@ -1490,6 +1694,22 @@ export class Presence extends DurableObject<Env> {
       return;
     }
 
+    /**
+     * 視聴者の声: 押した/離した。**配信者にだけ**知らせる(他の視聴者には配らない)。
+     * 音そのものはSFUを通るので、ここで扱うのは「いま誰が話しているか」の表示だけ
+     */
+    if (data.type === 'talk') {
+      const attachment = (ws.deserializeAttachment() ?? {}) as SocketAttachment;
+      if (!attachment.voice) return;
+      const on = (data as { on?: unknown }).on === true && (await this.voiceAllowed(ws));
+      if (attachment.talking === on) return;
+      attachment.talking = on;
+      ws.serializeAttachment(attachment);
+      const entry = this.voiceEntry(attachment);
+      if (entry) this.sendToBroadcasters({ type: 'viewerVoice', ...entry });
+      return;
+    }
+
     if (data.type !== 'chat' || typeof data.text !== 'string') return;
     // コメントを止めているルームでは受け付けない(クライアント側でも入力を塞ぐが、
     // 直接WebSocketへ送られる可能性があるのでサーバーでも弾く)
@@ -1527,10 +1747,12 @@ export class Presence extends DurableObject<Env> {
 
   /** 退場時: 同接を配り直し、視聴者の気配を消すよう伝える */
   private handleLeave(ws: WebSocket): void {
-    const attachment = (ws.deserializeAttachment() ?? {}) as { id?: string };
+    const attachment = (ws.deserializeAttachment() ?? {}) as SocketAttachment;
     if (attachment.id) {
       this.lastPeerAt.delete(attachment.id);
       this.broadcastJson({ type: 'peerLeft', id: attachment.id }, ws);
+      // 声を公開していた人なら、配信者の一覧から外す(配信者にだけ)
+      if (attachment.voice) this.sendToBroadcasters({ type: 'viewerVoiceLeft', id: attachment.id }, ws);
     }
     this.broadcastCount(ws);
   }
@@ -1567,8 +1789,13 @@ export class Presence extends DurableObject<Env> {
     const allowed = await commentsAllowed(this.env.SFU_STATE);
     const chosen = (await this.ctx.storage.get<boolean>(CHAT_ENABLED_KEY)) === true;
     const operator = { chat: allowed && chosen, commentsAllowed: allowed };
-    const stored = await this.ctx.storage.get<RoomSettings>(SETTINGS_KEY);
-    if (stored) return { ...defaultSettings(this.env), ...stored, ...operator };
+    const stored = await this.ctx.storage.get<RoomSettings & { viewerVoice?: unknown }>(SETTINGS_KEY);
+    if (stored) {
+      // viewerVoice は未実装の頃に置いていた枠(常に false で保存されている)。
+      // 意味を持たないので読み捨て、既定(全員話せる)に落とす
+      const { viewerVoice: _legacy, ...rest } = stored;
+      return { ...defaultSettings(this.env), ...rest, ...operator };
+    }
     const legacyPeerMode = await this.ctx.storage.get<PeerMode>(PEER_MODE_KEY);
     const base = { ...defaultSettings(this.env), ...operator };
     return legacyPeerMode ? { ...base, peerMode: legacyPeerMode } : base;

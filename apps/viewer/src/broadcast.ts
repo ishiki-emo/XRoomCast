@@ -12,6 +12,7 @@ import { createAuth } from './auth';
 import { readConfig, sameOriginWebSocketUrl, type RoomSettings } from './config';
 import { setupRoomSettings } from './roomSettings';
 import { setupStageConsole } from './stageConsole';
+import { setupViewerVoiceConsole, type ViewerVoiceMessage } from './viewerVoiceConsole';
 import { withRoom } from '@xroomcast/sync';
 import { PRESET_EXPRESSIONS, defaultGestureSettings } from './gestureExpressions';
 import { DEFAULT_WRIST_OFFSET, HmdBroadcast, setWristOffset } from './hmdBroadcast';
@@ -971,6 +972,16 @@ function setupPreview(): void {
   // 気配の公開範囲もルーム設定の一部として、まとめてこちらが受け持つ
   const roomSettings = setupRoomSettings({ room: config.room, auth });
 
+  // 視聴者の声(配信者にだけ届く)。VRの中でもこのページで鳴る
+  const viewerVoice = setupViewerVoiceConsole({
+    room: config.room,
+    auth,
+    setPeerTalking: (id, on) => preview.setPeerTalking(id, on),
+    onSummary: (text, allMuted) => preview.setViewerVoiceLabel(text, allMuted),
+    onTalkStart: () => preview.notifyViewerTalk(),
+  });
+  preview.onViewerVoiceMute = (muted) => viewerVoice.setAllMuted(muted);
+
   const connect = (): void => {
     const path = withAuth('/api/presence', config.room, auth);
     const ws = new WebSocket(sameOriginWebSocketUrl(path));
@@ -989,7 +1000,12 @@ function setupPreview(): void {
         if (data.type === 'peer' && data.id) preview.applyPeer(data.id, data);
         else if (data.type === 'peerLeft' && data.id) preview.removePeer(data.id);
         // 別のコンソールから変更された場合もこちらへ反映される
-        else if (data.type === 'settings' && data.settings) roomSettings.apply(data.settings);
+        else if (data.type === 'settings' && data.settings) {
+          roomSettings.apply(data.settings);
+          viewerVoice.setRoomVoice(data.settings.voice);
+        } else if (viewerVoice.handleMessage(data as ViewerVoiceMessage)) {
+          // 視聴者の声の一覧・話している表示・退室(配信者にだけ届く)
+        }
         else if (data.type === 'avatar' && data.url) {
           /**
            * 鏡に映すのは**操作中の席のアバターだけ**。席を見ずに反映すると、
@@ -1007,6 +1023,7 @@ function setupPreview(): void {
     ws.onclose = () => {
       if (pingTimer !== null) window.clearInterval(pingTimer);
       preview.clearPeers();
+      viewerVoice.reset();
       window.setTimeout(connect, 5000);
     };
   };
