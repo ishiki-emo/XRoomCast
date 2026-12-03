@@ -256,6 +256,18 @@ const settingsPanel = new SpatialPanel({
   title: '設定',
   sections: [
     {
+      // ARへ入る前に2D画面の音声ONを押していなくても、ここで鳴らせる
+      // (HMDではDOMの音声ボタンが見えないため)。一番よく触るので先頭に置く
+      title: '音声ON/OFF',
+      options: [
+        { label: '🔊 ON', value: 'sound-on' },
+        { label: '🔇 OFF', value: 'sound-off' },
+      ],
+      columns: 2,
+      initial: 'sound-off',
+      onSelect: (value) => setAudioMuted(value === 'sound-off'),
+    },
+    {
       title: 'アバター',
       options: [
         { label: '等身大', value: 'life' },
@@ -353,6 +365,7 @@ const arControls = document.getElementById('ar-controls') as HTMLElement;
 const sizeButtons = [...arControls.querySelectorAll<HTMLButtonElement>('[data-size]')];
 const shadowButtons = [...arControls.querySelectorAll<HTMLButtonElement>('[data-shadow]')];
 const audioButtons = [...arControls.querySelectorAll<HTMLButtonElement>('[data-audio]')];
+const soundButtons = [...arControls.querySelectorAll<HTMLButtonElement>('[data-sound]')];
 const peerButtons = [...arControls.querySelectorAll<HTMLButtonElement>('[data-peers]')];
 const stageButtons = [...arControls.querySelectorAll<HTMLButtonElement>('[data-stage]')];
 
@@ -404,6 +417,10 @@ for (const button of shadowButtons) {
 for (const button of audioButtons) {
   button.addEventListener('beforexrselect', (event) => event.preventDefault());
   button.addEventListener('click', () => setSpatialAudio(button.dataset.audio === 'spatial'));
+}
+for (const button of soundButtons) {
+  button.addEventListener('beforexrselect', (event) => event.preventDefault());
+  button.addEventListener('click', () => setAudioMuted(button.dataset.sound === 'off'));
 }
 for (const button of peerButtons) {
   button.addEventListener('beforexrselect', (event) => event.preventDefault());
@@ -683,19 +700,41 @@ function handleAudioTrack(slot: number, track: MediaStreamTrack | null): void {
     };
   }
   try {
+    // 音声ONのまま後からトラックが届いても鳴るよう、setTrack側で再開も試みる
     spatialAudio.setTrack(track, slot);
   } catch (error) {
     console.warn('[audio] 再生ノードの接続に失敗:', error);
   }
 }
 
-audioButton.addEventListener('click', () => {
-  audioMuted = !audioMuted;
+/**
+ * 音声のON/OFF。2D画面のボタン・AR中の設定(空間パネル/画面のチップ)・ARボタンの
+ * どこから変えても表示を揃える。**ユーザー操作の処理中に呼ぶこと**
+ * (ONのときは AudioContext の再開をその場で同期的に始めるため)
+ */
+function setAudioMuted(muted: boolean): void {
+  audioMuted = muted;
+  if (!muted) void spatialAudio.resume();
+  spatialAudio.setMuted(muted);
+  audioButton.textContent = muted ? '🔇 タップで音声ON' : '🔊 音声ON';
+  audioButton.classList.toggle('on', !muted);
+  settingsPanel.setActive(muted ? 'sound-off' : 'sound-on');
+  for (const button of soundButtons) {
+    button.classList.toggle('active', (button.dataset.sound === 'off') === muted);
+  }
+}
+
+audioButton.addEventListener('click', () => setAudioMuted(!audioMuted));
+setAudioMuted(true);
+
+// 「ARで見る」を押した時点で音声もONにする(ARの中から2D画面のボタンは押せないため)。
+// 音声を自動でONにするのはここだけ。以降のON/OFFはパネル・画面のトグルだけで変える
+arController.onEnterGesture = () => setAudioMuted(false);
+// AR中のトリガー/ピンチ: ONのまま AudioContext が止まっていたら起こし直すだけ。
+// パネルの「OFF」を押したトリガーの select もここへ来るので、ミュートは解除しない
+arController.onXrGesture = () => {
   if (!audioMuted) void spatialAudio.resume();
-  spatialAudio.setMuted(audioMuted);
-  audioButton.textContent = audioMuted ? '🔇 タップで音声ON' : '🔊 音声ON';
-  audioButton.classList.toggle('on', !audioMuted);
-});
+};
 
 function setSpatialAudio(on: boolean): void {
   // 使えない端末では選ばせない(選べても無音になるだけなので)

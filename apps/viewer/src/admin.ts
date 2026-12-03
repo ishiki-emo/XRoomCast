@@ -5,6 +5,7 @@
  * - ルームの開設・閉鎖と、視聴URL・配信者URL(QR付き)の表示。開設したルームだけが使える
  * - ルームの一覧(配信中か・視聴者数・設定・使っているアバターとステージ)
  * - ルームにアップロードされたVRM・ステージモデルの削除
+ * - 既定のアバター(配信者が選ぶ前に配るVRM)のアップロードと切り替え
  *
  * 入り方は2つ。**Cloudflare Access で /admin と /api/admin を保護してログインする**(推奨。
  * URLに鍵が載らない)か、予備の管理者キーで /admin/<キー> から開く(Worker の ADMIN_KEY)。
@@ -391,6 +392,121 @@ function renderRooms(rooms: RoomStatus[]): void {
   }
 }
 
+// ---- 既定のアバター ----
+const defaultCurrentEl = document.getElementById('d-current') as HTMLDivElement;
+const defaultFileInput = document.getElementById('d-file') as HTMLInputElement;
+const defaultUploadButton = document.getElementById('d-upload') as HTMLButtonElement;
+const defaultListEl = document.getElementById('d-list') as HTMLUListElement;
+
+interface DefaultAvatarItem extends FileItem {
+  name: string;
+  /** セットアップのウィザードで入れたもの */
+  setup?: boolean;
+}
+
+function errorText(error: unknown): string {
+  return String(error instanceof Error ? error.message : error);
+}
+
+async function useDefaultAvatar(itemKey: string): Promise<void> {
+  await api('/api/admin/default-avatar/use', {
+    method: 'POST',
+    body: JSON.stringify({ key: itemKey }),
+  });
+  await refreshDefaultAvatar();
+}
+
+async function refreshDefaultAvatar(): Promise<void> {
+  try {
+    const data = await api<{ current: string | null; items: DefaultAvatarItem[] }>(
+      '/api/admin/default-avatar',
+    );
+    const current = data.items.find((item) => item.key === data.current);
+    defaultCurrentEl.textContent = data.current
+      ? `いまの既定: ${current?.name ?? data.current}`
+      : 'まだ決まっていません(VRMをアップロードしてください)';
+    defaultCurrentEl.className = `policy ${data.current ? 'on' : 'off'}`;
+
+    defaultListEl.replaceChildren();
+    for (const item of data.items) {
+      const li = el('li');
+      li.append(el('span', 'name', `🧍 ${item.name}`));
+      if (item.setup) li.append(el('span', 'setup', 'セットアップ'));
+      li.append(el('span', 'size', formatSize(item.size)));
+      if (item.key === data.current) {
+        li.append(el('span', 'used', '既定にしています'));
+      } else {
+        const use = el('button', undefined, '既定にする');
+        use.addEventListener('click', () => {
+          use.disabled = true;
+          void useDefaultAvatar(item.key).catch((error: unknown) => {
+            use.disabled = false;
+            setStatus(errorText(error), true);
+          });
+        });
+        li.append(use);
+      }
+      // セットアップのもの(R2のトップレベル)と、いま既定のものは消させない
+      if (!item.setup && item.key !== data.current) {
+        const remove = el('button', 'danger', '削除');
+        remove.addEventListener('click', () => {
+          if (!confirm(`「${item.name}」を削除しますか？元に戻せません。`)) return;
+          remove.disabled = true;
+          void api('/api/admin/default-avatar/delete', {
+            method: 'POST',
+            body: JSON.stringify({ key: item.key }),
+          })
+            .then(() => refreshDefaultAvatar())
+            .catch((error: unknown) => {
+              remove.disabled = false;
+              setStatus(errorText(error), true);
+            });
+        });
+        li.append(remove);
+      }
+      defaultListEl.append(li);
+    }
+  } catch (error) {
+    defaultCurrentEl.textContent = `読み込めませんでした: ${errorText(error)}`;
+    defaultCurrentEl.className = 'policy off';
+  }
+}
+
+defaultFileInput.addEventListener('change', () => {
+  defaultUploadButton.disabled = !defaultFileInput.files?.length;
+});
+defaultUploadButton.addEventListener('click', () => {
+  const file = defaultFileInput.files?.[0];
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith('.vrm')) {
+    setStatus('.vrm のファイルを選んでください', true);
+    return;
+  }
+  defaultUploadButton.disabled = true;
+  defaultUploadButton.textContent = 'アップロード中...';
+  // 本体をそのまま送る(api() は JSON 用なので使わない)
+  void fetch(`/api/admin/default-avatar/upload?name=${encodeURIComponent(file.name)}&use=1`, {
+    method: 'POST',
+    headers: {
+      ...(key ? { Authorization: `Bearer ${key}` } : {}),
+      'Content-Type': 'application/octet-stream',
+    },
+    body: file,
+  })
+    .then(async (res) => {
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(data.error ?? `アップロードに失敗しました (${res.status})`);
+      defaultFileInput.value = '';
+      setStatus(`「${file.name}」を既定のアバターにしました`);
+      await refreshDefaultAvatar();
+    })
+    .catch((error: unknown) => setStatus(errorText(error), true))
+    .finally(() => {
+      defaultUploadButton.textContent = 'アップロードして既定にする';
+      defaultUploadButton.disabled = !defaultFileInput.files?.length;
+    });
+});
+
 async function refresh(): Promise<void> {
   try {
     const data = await api<{
@@ -455,6 +571,7 @@ newRoomInput.addEventListener('keydown', (event) => {
 
 // キーが無くても試す(Accessでログインしていれば通る)。断られたら理由がそのまま出る
 void refresh();
+void refreshDefaultAvatar();
 window.setInterval(() => {
   // ファイル一覧やURLを見ている最中に並びが変わらないよう、開いていないときだけ自動更新する
   const busy = openFiles.size > 0 || openLinks.size > 0 || !qrStage.hidden;

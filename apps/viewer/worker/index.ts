@@ -25,6 +25,7 @@ import {
 } from './auth';
 import { commentsAllowed, handleAdminApi } from './admin';
 import { DEFAULT_ROOM, ROOM_PATTERN, isOpen, readRoom } from './rooms';
+import { MAX_VRM_BYTES, defaultVrmKey, sanitizeVrmName } from './vrmFiles';
 
 interface Env extends AuthEnv {
   ASSETS: Fetcher;
@@ -33,7 +34,10 @@ interface Env extends AuthEnv {
   PRESENCE: DurableObjectNamespace;
   CF_REALTIME_APP_ID?: string;
   CF_REALTIME_APP_SECRET?: string;
-  /** /watch で使う既定VRMのR2キー(wrangler.jsoncのvars) */
+  /**
+   * セットアップで決めた既定VRMのR2キー(wrangler.jsoncのvars)。
+   * 管理画面で選び直していればそちらが優先される(vrmFiles.ts)
+   */
   DEFAULT_VRM_KEY?: string;
 }
 
@@ -60,12 +64,6 @@ function audioPublisherKey(room: string): string {
 }
 
 /**
- * アップロードVRMのサイズ上限。Workersのリクエストボディ上限(100MB)より
- * 手前で弾いて、分かりやすいエラーを返す
- */
-const MAX_VRM_BYTES = 80 * 1024 * 1024;
-
-/**
  * ステージモデルの上限。**視聴者全員がダウンロードする**ので、VRMより厳しくする
  * (演出のために毎回配るものなので軽さを優先する)
  */
@@ -81,19 +79,6 @@ function roomStagePrefix(room: string): string {
   return `rooms/${room}/stage/`;
 }
 
-/**
- * アップロードされたファイル名の検証。日本語名は許すが、パス区切り・
- * 相対参照・制御文字は弾く(R2キーに直接使うため)
- */
-function sanitizeVrmName(raw: string): string | null {
-  const base = (raw.split(/[\\/]/).pop() ?? '').trim();
-  if (!base || base.length > 100) return null;
-  if (base.startsWith('.') || base.includes('..')) return null;
-  if (/[\u0000-\u001f\u007f]/.test(base)) return null;
-  if (!base.toLowerCase().endsWith('.vrm')) return null;
-  return base;
-}
-
 /** ステージモデル用。中身の検証はしないので拡張子だけで受ける */
 function sanitizeStageName(raw: string): string | null {
   const name = sanitizeVrmName(raw.replace(/\.(glb|gltf)$/i, '.vrm'));
@@ -102,10 +87,15 @@ function sanitizeStageName(raw: string): string | null {
   return /\.(glb|gltf)$/i.test(original) ? original : null;
 }
 
-/** R2キーを /vrm/ 配信URLに変換する(パス区切りは保ったままエンコード) */
-function vrmUrlFor(key: string, token: string): string {
+/**
+ * R2キーを /vrm/ 配信URLに変換する(パス区切りは保ったままエンコード)。
+ * version(R2のetag)を付けると、そのURLは中身が変わらない前提で長くキャッシュできる。
+ * 同じ名前で上書き・既定のアバターの差し替えをしても etag が変わるのでURLも変わり、古いものは使われない
+ */
+function vrmUrlFor(key: string, token: string, version?: string): string {
   const path = key.split('/').map(encodeURIComponent).join('/');
-  return `/vrm/${path}?k=${encodeURIComponent(token)}`;
+  const v = version ? `&v=${encodeURIComponent(version)}` : '';
+  return `/vrm/${path}?k=${encodeURIComponent(token)}${v}`;
 }
 
 /** 短縮URLの解決に渡すルーム名の規則(auth.tsは文字種を知らない) */
@@ -654,7 +644,7 @@ async function handleVrmApi(request: Request, env: Env, url: URL): Promise<Respo
       size: object.size,
       uploaded: object.uploaded.getTime(),
     }));
-    return json(200, { room, items, defaultKey: env.DEFAULT_VRM_KEY ?? null });
+    return json(200, { room, items, defaultKey: await defaultVrmKey(env) });
   }
 
   if (request.method === 'POST' && url.pathname === '/api/vrm/delete') {
@@ -711,18 +701,20 @@ async function handleAvatarApi(request: Request, env: Env, url: URL): Promise<Re
   const prefix = roomVrmPrefix(room);
   const localName = key.startsWith(prefix) ? key.slice(prefix.length) : null;
   // 自ルームにアップロードしたVRMか、共有の既定VRMだけを許可する
+  const sharedDefault = await defaultVrmKey(env);
   const allowed =
     (localName !== null && sanitizeVrmName(localName) === localName) ||
-    (Boolean(env.DEFAULT_VRM_KEY) && key === env.DEFAULT_VRM_KEY);
+    (sharedDefault !== null && key === sharedDefault);
   if (!allowed) return json(400, { error: 'このルームでは使えないキーです' });
-  if (!(await env.VRM_BUCKET.head(key))) {
+  const head = await env.VRM_BUCKET.head(key);
+  if (!head) {
     return json(404, { error: 'R2にそのVRMがありません' });
   }
 
   const record: AvatarRecord = {
     key,
     name: key.slice(key.lastIndexOf('/') + 1),
-    url: vrmUrlFor(key, env.VRM_TOKEN),
+    url: vrmUrlFor(key, env.VRM_TOKEN, head.etag),
     ts: Date.now(),
   };
   const stub = env.PRESENCE.get(env.PRESENCE.idFromName(room));
@@ -834,12 +826,13 @@ async function handleStageApi(request: Request, env: Env, url: URL): Promise<Res
     if (localName === null || sanitizeStageName(localName) !== localName) {
       return json(400, { error: 'このルームでは使えないキーです' });
     }
-    if (!(await env.VRM_BUCKET.head(key))) {
+    const head = await env.VRM_BUCKET.head(key);
+    if (!head) {
       return json(404, { error: 'R2にそのモデルがありません' });
     }
     record.key = key;
     record.name = localName;
-    record.url = vrmUrlFor(key, env.VRM_TOKEN);
+    record.url = vrmUrlFor(key, env.VRM_TOKEN, head.etag);
   }
 
   const result = await stub.fetch('https://presence.internal/stage', {
@@ -1746,8 +1739,11 @@ export default {
       if (!isOpen(await readRoom(env.SFU_STATE, resolved.room, DEFAULT_ROOM))) {
         return roomClosedPage();
       }
-      const vrmKey = env.DEFAULT_VRM_KEY ?? 'avatar.vrm';
-      const vrmParam = encodeURIComponent(`/vrm/${vrmKey}?k=${env.VRM_TOKEN ?? ''}`);
+      const vrmKey = (await defaultVrmKey(env)) ?? 'avatar.vrm';
+      const vrmHead = await env.VRM_BUCKET.head(vrmKey);
+      const vrmParam = encodeURIComponent(
+        vrmUrlFor(vrmKey, env.VRM_TOKEN ?? '', vrmHead?.etag),
+      );
       const roomParam = encodeURIComponent(resolved.room);
       // 視聴トークンをビューアへ引き継ぐ(REQUIRE_VIEWER_TOKEN時にAPIの認可で使う)。
       // 既定では検証されないので、従来の視聴URLとの互換は保たれる
@@ -1824,17 +1820,28 @@ export default {
         return new Response('forbidden', { status: 403 });
       }
       const key = decodeURIComponent(url.pathname.slice('/vrm/'.length));
-      const object = await env.VRM_BUCKET.get(key);
+      // 会場Wi-Fiで全員が同時に読み込むので、端末のブラウザにキャッシュさせる。
+      // URLに付けた v(etag) が今の中身と一致するときだけ長期キャッシュ(immutable)。
+      // v が無い・古いURLは毎回 ETag で確かめる(変わっていなければ304で本体を送らない)。
+      // トークン付きURLなので共有キャッシュには載せない(private)
+      const object = await env.VRM_BUCKET.get(key, { onlyIf: request.headers });
       if (!object) {
         return new Response('not found', { status: 404 });
       }
-      return new Response(object.body, {
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': String(object.size),
-          'Cache-Control': 'private, no-store',
-        },
+      const versioned = url.searchParams.get('v') === object.etag;
+      const headers = new Headers({
+        'Content-Type': 'application/octet-stream',
+        ETag: object.httpEtag,
+        'Cache-Control': versioned
+          ? 'private, max-age=31536000, immutable'
+          : 'private, no-cache',
       });
+      if (!('body' in object)) {
+        // If-None-Match が一致した(条件に合わず本体を返さなかった)
+        return new Response(null, { status: 304, headers });
+      }
+      headers.set('Content-Length', String(object.size));
+      return new Response(object.body, { headers });
     }
 
     return env.ASSETS.fetch(request);
