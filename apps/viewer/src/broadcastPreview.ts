@@ -179,6 +179,12 @@ export function setupBroadcastPreview(options: {
   let avatar: Avatar | null = null;
   let loading = false;
   let currentUrl: string | null = null;
+  /**
+   * 読み込み中に届いた次のアバター(最後の1つだけ覚える)。
+   * 以前は読み込み中の切り替えを捨てていたため、続けてアップロード・切り替えると
+   * プレビュー(とVRの中の自分)が途中のアバターのまま止まり、切り替わらなくなっていた
+   */
+  let pendingUrl: string | null = null;
   let liveBlend = 0;
   let lastPacketAt = 0;
   let localPose: (() => SampledFrame | null) | null = null;
@@ -242,7 +248,11 @@ export function setupBroadcastPreview(options: {
   }
 
   async function loadAvatar(url: string): Promise<void> {
-    if (loading || url === currentUrl) return;
+    if (loading) {
+      pendingUrl = url;
+      return;
+    }
+    if (url === currentUrl) return;
     loading = true;
     currentUrl = url;
     setStatus('アバターを読み込み中...');
@@ -276,6 +286,10 @@ export function setupBroadcastPreview(options: {
       currentUrl = null;
     } finally {
       loading = false;
+      // 読み込み中に別のアバターへ切り替えられていたら、最後に頼まれたものを読み直す
+      const next = pendingUrl;
+      pendingUrl = null;
+      if (next !== null && next !== currentUrl) void loadAvatar(next);
     }
   }
 
