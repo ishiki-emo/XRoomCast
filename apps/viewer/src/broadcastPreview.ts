@@ -24,6 +24,7 @@ import { SpatialPanel, type PanelSection } from './spatialUI';
 import { XrPanelController } from './xrPanelController';
 import { HandMenu } from './handMenu';
 import { VenueScreen, type VenueScreenSize } from './venueScreen';
+import { HAND_LOCK_OPTIONS } from './vrGestures';
 import { MicLipSync } from './micLipSync';
 import { MicHud, HUD_LAYER } from './micHud';
 
@@ -469,6 +470,23 @@ export function setupBroadcastPreview(options: {
           handle.onWristChange?.(axis, value.endsWith('+') ? 15 : -15);
         },
       },
+      // 手の形の固定。指の形だけを固定し、手の位置と向きは追従する。表情の「手で切替」は実際の手の動きで変わる
+      ...(['left', 'right'] as const).map((side) => ({
+        title: side === 'left' ? '左手の形' : '右手の形',
+        tab: '手',
+        columns: 4,
+        options: [
+          { label: '追従', value: `hand-${side}-follow` },
+          ...HAND_LOCK_OPTIONS.map((option) => ({ label: option.label, value: `hand-${side}-${option.key}` })),
+        ],
+        initial: `hand-${side}-${
+          HAND_LOCK_OPTIONS.find((option) => option.gesture === broadcast.handLocks[side])?.key ?? 'follow'
+        }`,
+        onSelect: (value: string) => {
+          const key = value.slice(`hand-${side}-`.length);
+          broadcast.setHandLock(side, HAND_LOCK_OPTIONS.find((option) => option.key === key)?.gesture ?? null);
+        },
+      })),
       {
         // 「手で切替」はジェスチャーに割り当てた表情、ほかは選んだ表情に固定(ジェスチャーより優先)
         title: '表情',
@@ -538,7 +556,7 @@ export function setupBroadcastPreview(options: {
   // 操作パネルはタブに分けて、手に載せる(VRChat のクイックメニューのように。handMenu.ts)
   const panel = new SpatialPanel({
     title: 'メニュー(B/Yで開閉)',
-    tabs: ['配信', '視点', '表情', '体', '手首'],
+    tabs: ['配信', '視点', '表情', '手', '体', '手首'],
     sections: panelSections,
     width: 0.28,
     anchor: 'bottom',

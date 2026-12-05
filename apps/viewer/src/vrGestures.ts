@@ -185,6 +185,25 @@ export class GestureStabilizer {
   }
 }
 
+/** 手の形を固定するときに選べる形(ニュートラル以外)。VRのメニューの表示と、覚えておく値 */
+export const HAND_LOCK_OPTIONS: readonly { gesture: Gesture; label: string; key: string }[] = [
+  { gesture: GESTURE.fist, label: 'グー', key: 'fist' },
+  { gesture: GESTURE.handOpen, label: 'パー', key: 'open' },
+  { gesture: GESTURE.fingerPoint, label: '指さし', key: 'point' },
+  { gesture: GESTURE.victory, label: 'ピース', key: 'victory' },
+  { gesture: GESTURE.rockNRoll, label: 'ロック', key: 'rock' },
+  { gesture: GESTURE.handGun, label: '銃', key: 'gun' },
+  { gesture: GESTURE.thumbsUp, label: 'グッド', key: 'thumbsup' },
+];
+
+/** 固定した手の形(握り具合に左右されない、いちばんはっきりした形) */
+export function lockedHandPose(gesture: Gesture): { curls: FingerCurls; spread: number } {
+  return gesturePose(
+    { gesture, weight: 1 },
+    { trigger: 0, triggerTouched: false, grip: 0, thumbDown: false },
+  );
+}
+
 /**
  * ジェスチャーごとの指の形([親指, 人差し指, 中指, 薬指, 小指]と開き具合)。
  * ニュートラルは決まった形にせず、トリガー・グリップの握り具合に合わせて指を曲げる

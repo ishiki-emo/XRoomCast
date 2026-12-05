@@ -9,6 +9,7 @@
  *
  * 書き出し・読み込み(JSON)で、別のPCへ持っていける
  */
+import { HAND_LOCK_OPTIONS } from './vrGestures';
 
 const STORAGE_KEY = 'xroomcast.webcam.calibration';
 
@@ -30,6 +31,11 @@ export interface WebcamSettings {
   smoothing: number;
   /** 手も推定するか(カメラ1台では奥行きが取れず暴れやすいので、既定はオフ) */
   hands: boolean;
+  /**
+   * 固定した手の形(左右)。値は HAND_LOCK_OPTIONS(vrGestures.ts)の key、null は追従。
+   * 固定するのは指の形だけで、手の位置と向きは推定のまま
+   */
+  handLock: { left: string | null; right: string | null };
 }
 
 export const DEFAULT_SETTINGS: WebcamSettings = {
@@ -37,6 +43,7 @@ export const DEFAULT_SETTINGS: WebcamSettings = {
   templates: [],
   smoothing: 0.5,
   hands: false,
+  handLock: { left: null, right: null },
 };
 
 function isShape(value: unknown): value is Shape {
@@ -65,6 +72,10 @@ export function parseSettings(value: unknown): WebcamSettings {
     settings.smoothing = v.smoothing;
   }
   if (typeof v.hands === 'boolean') settings.hands = v.hands;
+  const lock = v.handLock as Record<string, unknown> | undefined;
+  const lockKey = (key: unknown): string | null =>
+    typeof key === 'string' && HAND_LOCK_OPTIONS.some((option) => option.key === key) ? key : null;
+  settings.handLock = { left: lockKey(lock?.left), right: lockKey(lock?.right) };
   return settings;
 }
 

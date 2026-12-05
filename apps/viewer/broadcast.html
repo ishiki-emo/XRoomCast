@@ -128,6 +128,7 @@
       }
       /* 左右の列をカードにする */
       #col-live,
+      #col-preview,
       #col-settings {
         box-sizing: border-box;
         min-width: 0;
@@ -560,7 +561,12 @@
         color: #666;
         font-size: 13px;
       }
-      /* 広い画面では2列: 左に配信操作とプレビュー(スクロールしても残す)、右に設定のタブ */
+      /*
+       * 狭い画面は1列(上から 配信 → プレビュー → 設定)。
+       * PCの画面では、ページ全体をスクロールせずに収める: 列ごとに画面の高さに合わせ、はみ出す分は列の中でスクロールする
+       *  - 980px〜: 左にプレビュー、右に 配信 と 設定 を縦に
+       *  - 1280px〜: 3列(配信 | プレビュー | 設定)
+       */
       #layout {
         display: grid;
         grid-template-columns: minmax(0, 1fr);
@@ -568,17 +574,100 @@
       }
       @media (min-width: 980px) {
         #wrap {
-          max-width: 1200px;
+          max-width: 1760px;
+          height: 100vh;
+          box-sizing: border-box;
+          padding: 14px 20px;
+          display: flex;
+          flex-direction: column;
+        }
+        /* 見出しは1行に詰める(縦の場所をプレビューに回す) */
+        #head {
+          display: flex;
+          align-items: baseline;
+          gap: 14px;
+          flex-wrap: wrap;
+          margin-bottom: 12px;
+        }
+        #head .brand {
+          margin: 0;
+          align-self: center;
+        }
+        #head h1 {
+          font-size: 22px;
+          margin: 0;
+        }
+        #head .sub {
+          margin: 0;
+        }
+        /* 版の表示は右下に小さく(縦の場所を取らない) */
+        p.note#app-version {
+          position: fixed;
+          right: 14px;
+          bottom: 0;
+          margin: 0;
+          font-size: 11px;
+        }
+        #b-toggle {
+          flex: 1 1 140px;
+          padding: 12px 16px;
+          white-space: nowrap;
+        }
+        #col-settings .tab {
+          padding: 7px 6px;
+          font-size: 13px;
+          white-space: nowrap;
         }
         #layout {
-          grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-          align-items: start;
+          flex: 1;
+          min-height: 0;
+          gap: 16px;
+          grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+          grid-template-rows: auto minmax(0, 1fr);
+          grid-template-areas:
+            'preview live'
+            'preview settings';
         }
         #col-live {
-          position: sticky;
-          top: 16px;
-          max-height: calc(100vh - 32px);
+          grid-area: live;
+          max-height: 48vh;
+        }
+        #col-preview {
+          grid-area: preview;
+        }
+        #col-settings {
+          grid-area: settings;
+        }
+        #col-live,
+        #col-preview,
+        #col-settings {
+          min-height: 0;
           overflow-y: auto;
+          overflow-x: hidden;
+          padding: 14px 16px;
+        }
+        /* 列の頭の見出しは上の余白を詰める */
+        #col-live > h2:first-child,
+        #col-preview > h2:first-child {
+          margin-top: 0;
+        }
+        #col-live h2,
+        #col-preview h2 {
+          margin: 18px 0 8px;
+        }
+        /* プレビューは列の幅いっぱい。ただし高さは画面の6割まで(下のボタンが隠れないように) */
+        #p-canvas {
+          max-height: 60vh;
+        }
+      }
+      @media (min-width: 1280px) {
+        #layout {
+          grid-template-columns: minmax(280px, 0.75fr) minmax(0, 1.6fr) minmax(370px, 1fr);
+          grid-template-rows: minmax(0, 1fr);
+          grid-template-areas: 'live preview settings';
+        }
+        #col-live {
+          max-height: none;
         }
       }
       /* 設定のタブは、丸い切り替えスイッチのように並べる */
@@ -650,6 +739,9 @@
       p.note#app-version {
         text-align: center;
       }
+      .note-body {
+        margin-top: 10px;
+      }
       .warn {
         margin: 10px 0 0;
         padding: 8px 12px;
@@ -678,6 +770,9 @@
       #vc-status.live {
         border-color: color-mix(in srgb, var(--mint) 60%, transparent);
         background: color-mix(in srgb, var(--mint) 14%, var(--card));
+      }
+      #vc-video[hidden] {
+        display: none;
       }
       #vc-video {
         display: block;
@@ -743,31 +838,34 @@
   </head>
   <body>
     <div id="wrap">
-      <div class="brand"><span class="brand-mark">✦</span>XRoomCast</div>
-      <h1>🎙 <span class="title">配信者コンソール</span></h1>
-      <p class="sub" id="b-room">このページを開いている間だけ、マイク音声が視聴ページへ配信されます</p>
+      <header id="head">
+        <div class="brand"><span class="brand-mark">✦</span>XRoomCast</div>
+        <h1>🎙 <span class="title">配信者コンソール</span></h1>
+        <p class="sub" id="b-room">このページを開いている間だけ、マイク音声が視聴ページへ配信されます</p>
+      </header>
       <div id="layout">
-        <!-- 左列(広い画面ではスクロールしても残る): 配信の開始・停止とプレビュー -->
+        <!-- 左の列: 配信の開始・停止、視聴者の声、会場カメラ -->
         <section id="col-live">
           <div id="b-status">待機中</div>
-          <div class="row">
-            <label for="b-pid">配信者名</label>
-            <input id="b-pid" maxlength="32" placeholder="例: emo(英数字・-・_)" />
-            <label for="m-slot">声の席</label>
-            <select id="m-slot">
-              <option value="auto" selected>自動(自分の席)</option>
-              <option value="0">席0</option>
-              <option value="1">席1</option>
-              <option value="2">席2</option>
-              <option value="3">席3</option>
-            </select>
-          </div>
           <div class="row">
             <button id="b-toggle">マイク配信を開始</button>
             <button id="b-leave" class="small danger">退室する(席を空ける)</button>
           </div>
-          <details class="note">
-            <summary>ⓘ マイク・配信者名・退室について</summary>
+          <details class="note" id="b-seat-settings">
+            <summary>⚙ 配信者名・声の席・退室について(ふつうはそのままで大丈夫)</summary>
+            <div class="row">
+              <label for="b-pid">配信者名</label>
+              <input id="b-pid" maxlength="32" placeholder="例: emo(英数字・-・_)" />
+              <label for="m-slot">声の席</label>
+              <select id="m-slot">
+                <option value="auto" selected>自動(自分の席)</option>
+                <option value="0">席0</option>
+                <option value="1">席1</option>
+                <option value="2">席2</option>
+                <option value="3">席3</option>
+              </select>
+            </div>
+            <div class="note-body">
             ・音声はCloudflare Realtime SFUの音声トラック(Opus)として配信されます<br />
             ・ポーズ配信(VSeeFace+ブリッジ)とは独立して動きます<br />
             ・タブを閉じる/停止ボタンで配信は止まります<br />
@@ -779,6 +877,7 @@
             ・<strong>退室する</strong>は自分(配信者名)の席を空けます(マイクも停止。
             席1以降はアバターも片付きます)。<strong>ブリッジが動いたままだと数分で席を
             取り直す</strong>ので、ブリッジ利用時は先にブリッジを止めてください
+            </div>
           </details>
 
           <h2>🎙 視聴者の声</h2>
@@ -809,6 +908,10 @@
             ・映像だけで、音はありません。お客さんの声は「🎙 視聴者の声」から届きます
           </details>
 
+        </section>
+
+        <!-- 中央の列: プレビューと、配信のしかた(VR・Webカメラ)ごとの設定 -->
+        <section id="col-preview">
           <h2>👀 プレビューと視聴者</h2>
           <canvas id="p-canvas"></canvas>
           <div id="p-status">準備中...</div>
@@ -833,6 +936,12 @@
             <div class="row">
               <label class="ar-label"><input type="checkbox" id="w-hands" /> 手も動かす(実験的。カメラ1台では暴れやすいので、既定はオフ)</label>
             </div>
+            <div class="row">
+              <span class="ar-label">手の形</span>
+              <label class="ar-label">左手 <select id="w-lock-left"></select></label>
+              <label class="ar-label">右手 <select id="w-lock-right"></select></label>
+            </div>
+            <p class="note">「追従」以外を選ぶと、その手の指の形を固定します(手の位置と向きはそのまま)。「手も動かす」がオフでも効きます</p>
             <h3>表情の登録</h3>
             <div class="row">
               <button id="w-neutral" class="small">普通の顔を登録(3秒)</button>

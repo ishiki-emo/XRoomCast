@@ -39,6 +39,9 @@ import { PosePublisher } from './posePublisher';
 import {
   GESTURE,
   GestureStabilizer,
+  HAND_LOCK_OPTIONS,
+  lockedHandPose,
+  type Gesture,
   gestureFromController,
   gestureFromCurls,
   gesturePose,
@@ -169,6 +172,19 @@ interface Calibration {
  */
 export type PlayMode = 'standing' | 'seated';
 const PLAY_MODE_KEY = 'xroomcast.hmd.playMode';
+/** 固定した手の形(左右)。値は HAND_LOCK_OPTIONS の key */
+const HAND_LOCK_KEY = 'xroomcast.hmd.handLock';
+
+function loadHandLock(): Record<'left' | 'right', Gesture | null> {
+  const fromKey = (key: unknown): Gesture | null =>
+    HAND_LOCK_OPTIONS.find((option) => option.key === key)?.gesture ?? null;
+  try {
+    const saved = JSON.parse(localStorage.getItem(HAND_LOCK_KEY) ?? 'null') as Record<string, unknown> | null;
+    return { left: fromKey(saved?.left), right: fromKey(saved?.right) };
+  } catch {
+    return { left: null, right: null };
+  }
+}
 /** アバターが未読み込みのときの、立ったときの目の高さ(m) */
 const DEFAULT_STANDING_EYE = 1.5;
 
@@ -331,6 +347,8 @@ export class HmdBroadcast {
     right: [...RELAXED_CURLS] as FingerCurls,
   };
   private readonly controllerSpread = { left: 0.5, right: 0.5 };
+  /** 固定した手の形(null は追従)。VRのメニューで選び、この端末に覚える */
+  private readonly handLock: Record<'left' | 'right', Gesture | null> = loadHandLock();
   private lastExpressionAt = 0;
   /** 手元で作った最新の姿勢(配信していなくても作る。プレビューのアバターへ直接当てる) */
   private latest: SampledFrame | null = null;
@@ -353,6 +371,36 @@ export class HmdBroadcast {
   setGestureSettings(settings: GestureExpressionSettings): void {
     this.gestureMixer.setSettings(settings);
     for (const name of this.gestureMixer.expressionNames()) this.expressions.ensure(name);
+  }
+
+  /** 固定している手の形(null は追従) */
+  get handLocks(): Readonly<Record<'left' | 'right', Gesture | null>> {
+    return this.handLock;
+  }
+
+  /**
+   * 手の形を固定する(null で追従に戻す)。固定するのは指の形だけで、手の位置と向きは追従する。
+   * 表情の「手で切替」は、固定した形ではなく実際の手の動きで切り替わる
+   */
+  setHandLock(side: 'left' | 'right', gesture: Gesture | null): void {
+    this.handLock[side] = gesture;
+    try {
+      const toKey = (g: Gesture | null) => HAND_LOCK_OPTIONS.find((option) => option.gesture === g)?.key ?? null;
+      localStorage.setItem(
+        HAND_LOCK_KEY,
+        JSON.stringify({ left: toKey(this.handLock.left), right: toKey(this.handLock.right) }),
+      );
+    } catch {
+      // 覚えられないだけ
+    }
+  }
+
+  /** 固定した形へ、指をなめらかに寄せる(切り替えた瞬間に指がパッと変わらないように) */
+  private easeToLock(side: 'left' | 'right', gesture: Gesture, follow: number): void {
+    const target = lockedHandPose(gesture);
+    const current = this.controllerCurls[side];
+    for (let f = 0; f < 5; f++) current[f] = current[f]! + (target.curls[f]! - current[f]!) * follow;
+    this.controllerSpread[side] += (target.spread - this.controllerSpread[side]) * follow;
   }
 
   /** 操作パネルで選んだ表情(null でジェスチャーに戻す) */
@@ -623,8 +671,16 @@ export class HmdBroadcast {
           continue;
         }
         hands[side] = this.toNode(reading.wrist.transform, null, WRIST_TO_HAND[side]);
-        curls[side] = reading.curls;
-        spread[side] = reading.spread;
+        const locked = this.handLock[side];
+        if (locked !== null) {
+          this.easeToLock(side, locked, follow);
+        } else {
+          // 固定を外したとき・コントローラに持ち替えたときに、いまの指から寄せ始められるよう覚えておく
+          this.controllerCurls[side] = [...reading.curls] as FingerCurls;
+          this.controllerSpread[side] = reading.spread;
+        }
+        curls[side] = [...this.controllerCurls[side]] as FingerCurls;
+        spread[side] = this.controllerSpread[side];
         // 素手は指をそのまま送り、指の形から読んだジェスチャーは表情にだけ使う
         const fromHand = gestureFromCurls(reading.curls);
         gestures[side] = {
@@ -649,10 +705,17 @@ export class HmdBroadcast {
           gesture: this.stabilizers.controller[side].update(read.gesture, now),
           weight: read.weight,
         };
-        const target = gesturePose(gestures[side], input);
-        const current = this.controllerCurls[side];
-        for (let f = 0; f < 5; f++) current[f] = current[f]! + (target.curls[f]! - current[f]!) * follow;
-        this.controllerSpread[side] += (target.spread - this.controllerSpread[side]) * follow;
+        const locked = this.handLock[side];
+        if (locked !== null) {
+          this.easeToLock(side, locked, follow);
+        } else {
+          const target = gesturePose(gestures[side], input);
+          const current = this.controllerCurls[side];
+          for (let f = 0; f < 5; f++) current[f] = current[f]! + (target.curls[f]! - current[f]!) * follow;
+          this.controllerSpread[side] += (target.spread - this.controllerSpread[side]) * follow;
+        }
+      } else if (this.handLock[side] !== null) {
+        this.easeToLock(side, this.handLock[side]!, follow);
       }
       curls[side] = [...this.controllerCurls[side]] as FingerCurls;
       spread[side] = this.controllerSpread[side];
