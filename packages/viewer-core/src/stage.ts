@@ -13,6 +13,7 @@
  */
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { StageAnimator } from './stageAnimation';
 
 /** scenery.ts と同じ系統の淡い色 */
 const COLORS = {
@@ -101,6 +102,8 @@ export function createStage(): Stage {
   let loadedUrl: string | null = null;
   /** 読み込み中のURL(古い応答で新しいモデルを上書きしないため) */
   let loadingUrl: string | null = null;
+  /** モデルに入っていたアニメーション(無ければ null) */
+  let animator: StageAnimator | null = null;
 
   const add = (mesh: THREE.Mesh): THREE.Mesh => {
     // ARでは接地影を別に描いているので、ステージ側で影を作ると二重になる
@@ -236,6 +239,8 @@ export function createStage(): Stage {
 
   /** 読み込んだモデルを捨てる(差し替えのたびに積み上がらないように) */
   const clearModel = (): void => {
+    animator?.dispose();
+    animator = null;
     modelRoot.traverse((object) => {
       const mesh = object as THREE.Mesh;
       if (!mesh.isMesh) return;
@@ -277,12 +282,20 @@ export function createStage(): Stage {
         // 接地影と二重にならないよう、ステージ側は影を落とさない
         mesh.castShadow = false;
         mesh.receiveShadow = true;
+        // 骨で動く部品は、動いた先が元の範囲の外に出ると画面外と判定されて消えることがあるので、判定を切る
+        if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) mesh.frustumCulled = false;
       });
       modelRoot.add(gltf.scene);
+      if (gltf.animations.length > 0) animator = new StageAnimator(gltf.scene, gltf.animations);
       loadedUrl = url;
     },
     update(elapsedSeconds: number): void {
-      if (!root.visible || source !== 'builtin') return;
+      if (!root.visible) return;
+      if (source === 'model') {
+        animator?.update(elapsedSeconds);
+        return;
+      }
+      if (source !== 'builtin') return;
       for (const f of floaters) {
         const bob = Math.sin(elapsedSeconds * f.bobSpeed + f.phase) * f.amplitude;
         if (f.orbitRadius > 0) {
@@ -302,6 +315,7 @@ export function createStage(): Stage {
       }
     },
     dispose(): void {
+      clearModel();
       for (const item of disposables) item.dispose();
       root.clear();
     },
