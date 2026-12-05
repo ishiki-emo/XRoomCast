@@ -198,7 +198,13 @@ export function setupAvatarConsole(options: {
     }
   }
 
-  async function refresh(): Promise<void> {
+  /**
+   * 一覧と席の状態を取り直す。
+   * keepStatus: 操作(切り替え・削除・席を空ける)の結果をステータス行に残す。
+   * 以前は操作の直後に取り直して「配信中のアバター: …」で上書きしていたため、
+   * 失敗の理由が一瞬で消え、押しても何も起きないように見えていた
+   */
+  async function refresh(keepStatus = false): Promise<void> {
     try {
       const [listed, current] = await Promise.all([
         callJson('/api/vrm/list') as Promise<ListResponse>,
@@ -213,7 +219,7 @@ export function setupAvatarConsole(options: {
         if (record?.key) currentKeys[slotKey] = record.key;
       }
       render(listed.items ?? []);
-      reportCurrent();
+      if (!keepStatus) reportCurrent();
       reportSeat();
     } catch (error) {
       setStatus(`一覧の取得に失敗: ${String(error)}`, 'error');
@@ -247,7 +253,7 @@ export function setupAvatarConsole(options: {
       setStatus(`切り替えに失敗: ${String(error)}`, 'error');
     } finally {
       setBusy(false);
-      await refresh();
+      await refresh(true);
     }
   }
 
@@ -261,7 +267,7 @@ export function setupAvatarConsole(options: {
       setStatus(`削除に失敗: ${String(error)}`, 'error');
     } finally {
       setBusy(false);
-      await refresh();
+      await refresh(true);
     }
   }
 
@@ -325,7 +331,7 @@ export function setupAvatarConsole(options: {
           await switchTo(uploaded.key, uploaded.name ?? file.name);
         } else {
           setStatus(`「${file.name}」をアップロードしました`, 'live');
-          await refresh();
+          await refresh(true);
         }
       })
       .catch((error: unknown) => {
@@ -358,7 +364,7 @@ export function setupAvatarConsole(options: {
       setStatus(`席を空けられませんでした: ${String(error)}`, 'error');
     } finally {
       setBusy(false);
-      await refresh();
+      await refresh(true);
     }
   }
 
