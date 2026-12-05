@@ -106,6 +106,9 @@ function isRoomFileKey(key: string): boolean {
   );
 }
 
+/** 配信者名(pid)の文字種。index.ts の PID_PATTERN と同じ(循環importを避けて写している) */
+const ADMIN_PID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
+
 export async function handleAdminApi(request: Request, env: AdminEnv, url: URL): Promise<Response> {
   const auth = await authorize(env, request, url, { scope: 'admin', room: '' });
   if (!auth.ok) {
@@ -194,6 +197,25 @@ export async function handleAdminApi(request: Request, env: AdminEnv, url: URL):
       { method: 'POST' },
     );
     return json(200, { room, record });
+  }
+
+  // 配信元の強制退室と、その取り消し。止め忘れた配信元(シミュレーションやブリッジ)を片付ける
+  if (
+    request.method === 'POST' &&
+    (url.pathname === '/api/admin/rooms/kick' || url.pathname === '/api/admin/rooms/unkick')
+  ) {
+    const body = (await request.json()) as { room?: unknown; pid?: unknown };
+    const room = typeof body.room === 'string' ? body.room : '';
+    const pid = typeof body.pid === 'string' ? body.pid : '';
+    if (!ROOM_PATTERN.test(room)) return json(400, { error: 'room が不正です' });
+    if (!ADMIN_PID_PATTERN.test(pid)) return json(400, { error: '配信者名が不正です' });
+    const kick = url.pathname.endsWith('/kick');
+    const res = await presence(env, room).fetch(
+      `https://presence.internal/${kick ? 'admin-kick' : 'admin-unkick'}?room=${encodeURIComponent(room)}`,
+      { method: 'POST', body: JSON.stringify({ pid }) },
+    );
+    if (!res.ok) return json(502, { error: kick ? '強制退室に失敗しました' : '取り消しに失敗しました' });
+    return json(200, { room, pid, ...((await res.json()) as Record<string, unknown>) });
   }
 
   // 開設中のルームの視聴URLと配信者URL(今の世代で計算する)

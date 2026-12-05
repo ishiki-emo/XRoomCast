@@ -20,6 +20,8 @@ interface RoomStatus {
   viewers?: number;
   consoles?: number;
   publishers?: { pid: string; slot: number; updatedAt: number }[];
+  /** 強制退室させて、再登録を断っている配信者名 */
+  kicked?: { pid: string; slot: number | null; until: number }[];
   settings?: RoomSettings;
   avatars?: Record<string, { key: string; name: string }>;
   stage?: StageState;
@@ -251,6 +253,26 @@ async function renderLinks(room: RoomStatus, panel: HTMLElement): Promise<void> 
   }
 }
 
+/** 配信元の強制退室と、その取り消し */
+async function kickPublisher(room: string, pid: string, undo: boolean): Promise<void> {
+  try {
+    const result = await api<{ left?: number | null }>(
+      `/api/admin/rooms/${undo ? 'unkick' : 'kick'}`,
+      { method: 'POST', body: JSON.stringify({ room, pid }) },
+    );
+    await refresh();
+    setStatus(
+      undo
+        ? `「${pid}」の退室を取り消しました(同じ名前で配信し直せます)`
+        : typeof result.left === 'number'
+          ? `「${pid}」を退室させ、席${result.left}を空けました(10分間は同じ名前で配信できません)`
+          : `「${pid}」は配信していませんでした(10分間は同じ名前で配信できません)`,
+    );
+  } catch (error) {
+    setStatus(String(error instanceof Error ? error.message : error), true);
+  }
+}
+
 async function changeRoom(room: string, action: 'open' | 'close'): Promise<void> {
   try {
     const result = await api<{ reopened?: boolean }>(`/api/admin/rooms/${action}`, {
@@ -324,6 +346,28 @@ function renderRooms(rooms: RoomStatus[]): void {
       const metaEl = el('div', 'room-meta');
       for (const line of meta) metaEl.append(el('div', undefined, line));
       card.append(metaEl);
+
+      // 配信元ごとの強制退室。止め忘れた配信元(シミュレーション・ブリッジ)をここで片付ける
+      const seats = el('div', 'row');
+      for (const p of room.publishers ?? []) {
+        const button = el('button', 'danger', `席${p.slot}「${p.pid}」を強制退室`);
+        button.addEventListener('click', () => {
+          const message =
+            `ルーム「${room.room}」の席${p.slot}「${p.pid}」を強制退室させますか？\n\n` +
+            'アバターと声が視聴者の画面から消えます。\n' +
+            '10分間は同じ名前で配信し直せません(止め忘れたブリッジが戻ってこないように)。\n' +
+            '本人が配信を続けているなら、配信者側にはエラーが出ます。';
+          if (confirm(message)) void kickPublisher(room.room, p.pid, false);
+        });
+        seats.append(button);
+      }
+      for (const k of room.kicked ?? []) {
+        const minutes = Math.max(1, Math.ceil((k.until - Date.now()) / 60000));
+        const button = el('button', undefined, `「${k.pid}」の退室を取り消す(あと${minutes}分)`);
+        button.addEventListener('click', () => void kickPublisher(room.room, k.pid, true));
+        seats.append(button);
+      }
+      if (seats.childElementCount > 0) card.append(seats);
     }
 
     const row = el('div', 'row');
