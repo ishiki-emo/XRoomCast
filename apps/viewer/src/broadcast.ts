@@ -228,7 +228,15 @@ function releaseMic(): void {
 
 function startHeartbeat(): void {
   if (heartbeatTimer !== null) window.clearInterval(heartbeatTimer);
-  heartbeatTimer = window.setInterval(() => void register(), HEARTBEAT_MS);
+  // 定期の登録が断られたとき(管理画面からの強制退室など)は、黙らずに状態へ出す
+  heartbeatTimer = window.setInterval(() => {
+    register().catch((error: unknown) =>
+      setStatus(
+        `マイクの登録に失敗: ${error instanceof Error ? error.message : String(error)}`,
+        'error',
+      ),
+    );
+  }, HEARTBEAT_MS);
 }
 
 /** セッションごと破棄する(接続が壊れたときと、タブを閉じるとき) */

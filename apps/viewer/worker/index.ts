@@ -363,6 +363,9 @@ async function handleAudioPublisherUpdate(request: Request, env: Env, room: stri
     `https://presence.internal/audio?room=${encodeURIComponent(room)}`,
     { method: 'POST', body: JSON.stringify({ slot, audio }) },
   );
+  if (result.status === 423) {
+    return json(423, { error: 'この席は管理者が空けたため、しばらく音声を登録できません' });
+  }
   if (!result.ok) return json(502, { error: '音声の登録に失敗しました' });
   return json(200, { ok: true, slot, cleared: audio === null });
 }
@@ -626,6 +629,14 @@ async function handleSfuApi(request: Request, env: Env, url: URL): Promise<Respo
         }),
       },
     );
+    if (result.status === 423) {
+      const { until } = (await result.json().catch(() => ({}))) as { until?: number };
+      const minutes = Math.max(1, Math.ceil(((until ?? Date.now()) - Date.now()) / 60000));
+      return json(423, {
+        error: `管理者がこの配信者名(${sanitizePid(body.pid)})を退室させました。あと${minutes}分ほどは同じ名前で配信できません`,
+        until,
+      });
+    }
     if (!result.ok) {
       return json(result.status === 507 ? 507 : 502, {
         error:
@@ -1052,6 +1063,22 @@ function avatarStorageKey(slot: number): string {
 const PUBLISHERS_KEY = 'publishers';
 /** 会場カメラ(管理画面から送られている映像)。配信者にだけ知らせる */
 const CAMERA_KEY = 'venueCamera';
+/**
+ * 管理画面から強制退室させた配信元(pid → 再登録を断る期限と、空けた席)。
+ * 期限切れは読むときに捨てる(アラームは要らない)
+ */
+const KICKED_KEY = 'kicked';
+/**
+ * 強制退室のあと、同じ名前の再登録を断る時間。
+ * 止め忘れたブリッジ(5分ごとのハートビート)がすぐ席を取り直さないよう、それより長くする
+ */
+const KICK_BLOCK_MS = 10 * 60 * 1000;
+
+interface KickRecord {
+  until: number;
+  /** 退室させたときに空けた席(登録が無かったときは null) */
+  slot: number | null;
+}
 /** 現在のステージ。アバターと同じ扱い(接続時に配り、変更時に配信する) */
 const STAGE_KEY = 'stage';
 /**
@@ -1282,8 +1309,13 @@ export class Presence extends DurableObject<Env> {
         .filter((p) => now - p.updatedAt <= PUBLISHER_FRESH_MS)
         .map(({ pid, slot, updatedAt }) => ({ pid, slot, updatedAt }));
       const camera = await this.freshCamera();
+      const kicked = Object.entries(await this.activeKicks(now)).map(([pid, record]) => ({
+        pid,
+        ...record,
+      }));
       return Response.json({
         camera: camera ? { updatedAt: camera.updatedAt } : null,
+        kicked,
         viewers: sockets.length - broadcasters,
         consoles: broadcasters,
         publishers,
@@ -1414,6 +1446,10 @@ export class Presence extends DurableObject<Env> {
       const sessionId = String(body.sessionId);
       if (!sessionId) return new Response('sessionId required', { status: 400 });
 
+      // 管理画面から強制退室させた名前は、期限まで席を取り直させない
+      const kicked = (await this.activeKicks(now))[pid];
+      if (kicked) return Response.json({ until: kicked.until }, { status: 423 });
+
       let entry = fresh.find((p) => p.pid === pid);
       if (entry) {
         entry.sessionId = sessionId;
@@ -1433,6 +1469,41 @@ export class Presence extends DurableObject<Env> {
       await this.savePublishers(fresh, afterFingerprint !== beforeFingerprint);
       await this.scheduleExpiryAlarm();
       return Response.json({ slot: entry.slot });
+    }
+
+    /**
+     * 管理画面からの強制退室(Worker本体が管理者の認可を済ませたうえで呼ぶ)。
+     * 席の持ち物(アバター・音声)を片付け、同じ名前の再登録をしばらく断る
+     */
+    if (path === '/admin-kick') {
+      const { pid: rawPid } = (await request.json()) as { pid?: string };
+      const pid = String(rawPid ?? '');
+      const now = Date.now();
+      const stored = (await this.ctx.storage.get<PublisherEntry[]>(PUBLISHERS_KEY)) ?? [];
+      const fresh = stored.filter((p) => now - p.updatedAt <= PUBLISHER_FRESH_MS);
+      const leaving = fresh.find((p) => p.pid === pid);
+      if (leaving) await this.cleanupSeat(leaving.slot);
+      await this.savePublishers(
+        fresh.filter((p) => p.pid !== pid),
+        leaving !== undefined,
+      );
+      const kicks = await this.activeKicks(now);
+      const record: KickRecord = { until: now + KICK_BLOCK_MS, slot: leaving?.slot ?? null };
+      kicks[pid] = record;
+      await this.ctx.storage.put(KICKED_KEY, kicks);
+      await this.scheduleExpiryAlarm();
+      return Response.json({ ok: true, left: record.slot, until: record.until });
+    }
+
+    /** 強制退室の取り消し(期限を待たずに、同じ名前で配信し直せるようにする) */
+    if (path === '/admin-unkick') {
+      const { pid: rawPid } = (await request.json()) as { pid?: string };
+      const pid = String(rawPid ?? '');
+      const kicks = await this.activeKicks();
+      const existed = pid in kicks;
+      delete kicks[pid];
+      await this.saveKicks(kicks);
+      return Response.json({ ok: true, removed: existed });
     }
 
     // アバターを外す(席を空ける)。Worker本体が配信者キーを検証したうえで呼ぶ
@@ -1467,6 +1538,9 @@ export class Presence extends DurableObject<Env> {
         }
         return new Response(null, { status: 204 });
       }
+      // 強制退室で空けた席に、退室させた配信者のコンソールが音声を登録し直すのを断る
+      // (席は番号で持つので、pid の拒否だけでは声だけが戻ってくる)
+      if (await this.slotHeldByKick(slot)) return new Response(null, { status: 423 });
       await this.ctx.storage.put(key, next);
       // 登録が途絶えたまま配信者が落ちた場合に備え、失効時刻に自分で気づく
       await this.scheduleExpiryAlarm();
@@ -1730,6 +1804,31 @@ export class Presence extends DurableObject<Env> {
       this.broadcastJson({ type: 'audio', slot, audio: null });
       await this.syncAudioKv();
     }
+  }
+
+  /** 期限内の強制退室の一覧。期限切れはこの機会に捨てる */
+  private async activeKicks(now = Date.now()): Promise<Record<string, KickRecord>> {
+    const all = (await this.ctx.storage.get<Record<string, KickRecord>>(KICKED_KEY)) ?? {};
+    const active = Object.fromEntries(Object.entries(all).filter(([, r]) => r.until > now));
+    if (Object.keys(active).length !== Object.keys(all).length) await this.saveKicks(active);
+    return active;
+  }
+
+  private async saveKicks(kicks: Record<string, KickRecord>): Promise<void> {
+    if (Object.keys(kicks).length > 0) await this.ctx.storage.put(KICKED_KEY, kicks);
+    else await this.ctx.storage.delete(KICKED_KEY);
+  }
+
+  /**
+   * 強制退室で空けた席が、まだ誰にも使われていないか。
+   * 別の配信者がその席に入ったら、その人の音声は通す
+   */
+  private async slotHeldByKick(slot: number): Promise<boolean> {
+    const now = Date.now();
+    const kicks = Object.values(await this.activeKicks(now));
+    if (!kicks.some((k) => k.slot === slot)) return false;
+    const publishers = (await this.ctx.storage.get<PublisherEntry[]>(PUBLISHERS_KEY)) ?? [];
+    return !publishers.some((p) => p.slot === slot && now - p.updatedAt <= PUBLISHER_FRESH_MS);
   }
 
   /** 配信者一覧の保存とKVへの写し。変わったときだけ視聴者へ押し出す */
