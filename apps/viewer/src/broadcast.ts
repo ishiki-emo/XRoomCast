@@ -550,6 +550,7 @@ if (!key) {
     auth,
     resolveOwnSlot: fetchOwnSlot,
     resolveVacantSlot: fetchVacantSlot,
+    listLiveSlots: async () => [...new Set((await fetchPublishers())?.map((p) => p.slot) ?? [])].sort((a, b) => a - b),
     onSeatChanged: setMirrorSlot,
   });
   setupStageConsole({ room: config.room, auth });
