@@ -62,6 +62,17 @@ const VENUE_CAMERA_PREFIX = 'vc-';
 const CAMERA_FRESH_MS = 2 * 60 * 1000;
 /** ブリッジのハートビート(5分間隔)がこの時間途絶えたらパブリッシャー不在とみなす */
 const PUBLISHER_FRESH_MS = 15 * 60 * 1000;
+/**
+ * KVの写し(配信者・音声の一覧)の書き直し間隔。中身(顔ぶれ)が変わらないハートビートでは、
+ * この間隔を過ぎるまで書かない。以前はハートビートのたびに書いていて、配信者1人(ポーズ5分・
+ * 声4分ごと)で1日約650回になり、KVの無料枠(書き込み1日1,000回)に近づいていた
+ */
+const KV_REFRESH_MS = 20 * 60 * 1000;
+/**
+ * KVの写しを読む側の鮮度。写しは最長で「書き直し間隔+ハートビート間隔」古くなるので、それより長く取る。
+ * 配信者が居なくなったときは、DOの見回りが失効を検知して写しをすぐ書き直す(こちらは保険)
+ */
+const KV_FRESH_MS = 45 * 60 * 1000;
 
 // Workerのモジュールexportはハンドラ/Durable Objectクラスのみ許されるため定数はexportしない
 // (既定ルーム名とルーム名の規則は、管理画面のAPIと共有するため rooms.ts に置いている)
@@ -262,7 +273,7 @@ function parseAudios(raw: unknown): AudioEntry[] {
 async function readAudioPublishers(env: Env, room: string): Promise<AudioEntry[]> {
   const raw = await env.SFU_STATE.get(audioPublisherKey(room), 'json');
   return parseAudios(raw)
-    .filter((a) => Date.now() - a.updatedAt <= PUBLISHER_FRESH_MS)
+    .filter((a) => Date.now() - a.updatedAt <= KV_FRESH_MS)
     .sort((a, b) => a.slot - b.slot);
 }
 
@@ -270,7 +281,7 @@ async function readAudioPublishers(env: Env, room: string): Promise<AudioEntry[]
 async function readPublishers(env: Env, room: string): Promise<PublisherEntry[]> {
   const raw = await env.SFU_STATE.get(publisherKey(room), 'json');
   return parsePublishers(raw)
-    .filter((p) => Date.now() - p.updatedAt <= PUBLISHER_FRESH_MS)
+    .filter((p) => Date.now() - p.updatedAt <= KV_FRESH_MS)
     .sort((a, b) => a.slot - b.slot);
 }
 
@@ -1062,6 +1073,8 @@ function avatarStorageKey(slot: number): string {
 }
 /** 配信者(パブリッシャー)の席割り当て一覧(Durable Object内) */
 const PUBLISHERS_KEY = 'publishers';
+/** KVへ最後に写した中身の指紋と時刻(書き込みを減らすため、DOのストレージに持つ) */
+const KV_SYNC_KEY = 'kvSync';
 /** 会場カメラ(管理画面から送られている映像)。配信者にだけ知らせる */
 const CAMERA_KEY = 'venueCamera';
 /**
@@ -1837,9 +1850,13 @@ export class Presence extends DurableObject<Env> {
   /** 配信者一覧の保存とKVへの写し。変わったときだけ視聴者へ押し出す */
   private async savePublishers(entries: PublisherEntry[], changed: boolean): Promise<void> {
     await this.ctx.storage.put(PUBLISHERS_KEY, entries);
-    const record: PublishersRecord = { publishers: entries };
-    const roomName = (await this.ctx.storage.get<string>(ROOM_NAME_KEY)) ?? DEFAULT_ROOM;
-    await this.env.SFU_STATE.put(publisherKey(roomName), JSON.stringify(record));
+    const fingerprint = entries.map((p) => `${p.pid}:${p.slot}=${p.sessionId}`).join('|');
+    if (await this.kvCopyStale('publishers', fingerprint)) {
+      const record: PublishersRecord = { publishers: entries };
+      const roomName = (await this.ctx.storage.get<string>(ROOM_NAME_KEY)) ?? DEFAULT_ROOM;
+      await this.env.SFU_STATE.put(publisherKey(roomName), JSON.stringify(record));
+      await this.markKvCopied('publishers', fingerprint);
+    }
     if (changed) {
       this.broadcastJson({
         type: 'publishers',
@@ -1918,8 +1935,27 @@ export class Presence extends DurableObject<Env> {
   /** 音声パブリッシャー一覧のKVへの写し(途中入室者の状態API用) */
   private async syncAudioKv(): Promise<void> {
     const audios = await this.freshAudios();
+    const fingerprint = audios.map((a) => `${a.slot}=${a.sessionId}/${a.trackName}`).join('|');
+    if (!(await this.kvCopyStale('audio', fingerprint))) return;
     const roomName = (await this.ctx.storage.get<string>(ROOM_NAME_KEY)) ?? DEFAULT_ROOM;
     await this.env.SFU_STATE.put(audioPublisherKey(roomName), JSON.stringify({ audios }));
+    await this.markKvCopied('audio', fingerprint);
+  }
+
+  /**
+   * KVの写しを書き直すべきか。中身が変わったか、前に写してから KV_REFRESH_MS 過ぎたとき。
+   * ハートビートだけでは書かない(KVの書き込みは無料枠が1日1,000回と少ない)
+   */
+  private async kvCopyStale(name: 'publishers' | 'audio', fingerprint: string): Promise<boolean> {
+    const sync = (await this.ctx.storage.get<Record<string, { fp: string; at: number }>>(KV_SYNC_KEY)) ?? {};
+    const last = sync[name];
+    return !last || last.fp !== fingerprint || Date.now() - last.at >= KV_REFRESH_MS;
+  }
+
+  private async markKvCopied(name: 'publishers' | 'audio', fingerprint: string): Promise<void> {
+    const sync = (await this.ctx.storage.get<Record<string, { fp: string; at: number }>>(KV_SYNC_KEY)) ?? {};
+    sync[name] = { fp: fingerprint, at: Date.now() };
+    await this.ctx.storage.put(KV_SYNC_KEY, sync);
   }
 
   /**
