@@ -16,7 +16,8 @@ import { decodePacket } from '@xroomcast/protocol';
 import { Avatar } from '@xroomcast/viewer-core';
 import type { AuthProvider, SampledFrame } from '@xroomcast/sync';
 import type { HmdBroadcast } from './hmdBroadcast';
-import { IdleMotion, blendPose } from '@xroomcast/viewer-core';
+import type { StageState } from './config';
+import { IdleMotion, blendPose, createStage, setupScenery } from '@xroomcast/viewer-core';
 import { PeerPresence, type PeerState } from '@xroomcast/viewer-core';
 import { PoseStreamPlayer } from '@xroomcast/sync';
 import { SfuTransport } from '@xroomcast/sync';
@@ -32,6 +33,8 @@ const IDLE_AFTER_MS = 5000;
 const IDLE_BLEND_MS = 700;
 
 export interface PreviewHandle {
+  /** 配信者が決めたステージ(視聴ページと同じものをプレビューに出す) */
+  setStage(state: StageState): void;
   /** 配信者コンソールが受け取ったアバター切り替えを反映する */
   setAvatarUrl(url: string): void;
   /** Presence WebSocket から届いた視聴者の位置 */
@@ -101,9 +104,13 @@ export function setupBroadcastPreview(options: {
   // 視聴ページと揃える(threeの既定1.0だと周辺の解像度が落ちてボケる)
   renderer.xr.setFoveation(0);
 
+  // 影は視聴ページと揃える(ステージの床にアバターの影が落ちる)
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
   const scene = new THREE.Scene();
+  /** VRで入ったときの暗い背景(画面で見ているときは、視聴ページと同じ空・地面・ステージ) */
   const backgroundColor = new THREE.Color(0x1b1b22);
-  scene.background = backgroundColor;
 
   // ニアクリップは視聴ページと揃える(HMD配信中はこのカメラがXRで使われる)
   const camera = new THREE.PerspectiveCamera(35, 1, 0.02, 30);
@@ -113,13 +120,25 @@ export function setupBroadcastPreview(options: {
   controls.target.set(0, 1.0, 0);
   controls.enableDamping = true;
 
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x30303a, 1.4));
-  const key = new THREE.DirectionalLight(0xffffff, 1.6);
-  key.position.set(2, 4, 3);
-  scene.add(key);
+  /**
+   * 視聴ページと同じ見た目: パステルの空・地面・ライト(scenery)と、配信者が決めたステージ。
+   * プレビューは「視聴者に届いている姿」なので、ステージと空・地面の色も同じに出す。
+   * HMDで入っている間は出さない(パススルーは現実、VRは暗い空間とグリッド。ライトだけ残す)
+   */
+  const scenery = setupScenery(scene);
+  const stage = createStage();
+  scene.add(stage.object);
+  let stageState: StageState = { source: 'builtin' };
+  function refreshStage(): void {
+    const wanted = !xrSession && stageState.source !== 'none';
+    stage.setVisible(wanted);
+    // ステージを出している間は空の装飾を引っ込める(視聴ページと同じ。二重に飾らない)
+    scenery.setDecorationsVisible(stageState.source === 'none');
+  }
 
-  // 足元のグリッド(向きと距離感の手がかり)
+  // 足元のグリッド(VRの中での向きと距離感の手がかり)
   const grid = new THREE.GridHelper(6, 12, 0x4a4a58, 0x2e2e38);
+  grid.visible = false;
   scene.add(grid);
 
   /**
@@ -265,6 +284,7 @@ export function setupBroadcastPreview(options: {
     ([ar, vr]) => ({ ar, vr }),
   );
   let xrSession: XRSession | null = null;
+  refreshStage();
 
   // ---- 空間パネル(HMD中の操作。画面のボタンを押せないため) ----
   // 会場カメラの画面(VRの中だけに出す。venueScreen.ts)
@@ -272,6 +292,19 @@ export function setupBroadcastPreview(options: {
   scene.add(venueScreen.object);
 
   const handle: PreviewHandle = {
+    setStage(next: StageState): void {
+      stageState = next;
+      stage.setSource(next.source);
+      scenery.setTheme({ sky: next.sky ?? null, ground: next.ground ?? null });
+      if (next.source === 'model') {
+        void stage.loadModel(next.url ?? null).catch((error) => {
+          console.warn('[preview] ステージのモデルの読み込みに失敗:', error);
+        });
+      } else {
+        void stage.loadModel(null);
+      }
+      refreshStage();
+    },
     setAvatarUrl: (url) => void loadAvatar(url),
     applyPeer: (id, state) => peers.apply(id, state),
     removePeer: (id) => peers.remove(id),
@@ -602,7 +635,9 @@ export function setupBroadcastPreview(options: {
     logStartup('VRのセッション開始');
     xrSession = session;
     venueScreen.setXr(true);
-    // パススルーでは背景を消して現実を見せる。VRは暗い背景とグリッドを残す
+    // パススルーでは背景を消して現実を見せる。VRは暗い背景とグリッドにする(空・地面・ステージは出さない)
+    scenery.setARMode(true);
+    refreshStage();
     scene.background = mode === 'ar' ? null : backgroundColor;
     grid.visible = mode === 'vr';
 
@@ -626,8 +661,9 @@ export function setupBroadcastPreview(options: {
       handMenu.close();
       micHud.hide();
       menuIntroduced = false;
-      scene.background = backgroundColor;
-      grid.visible = true;
+      scenery.setARMode(false);
+      refreshStage();
+      grid.visible = false;
       avatarRoot.position.set(0, 0, 0);
       avatarRoot.quaternion.identity();
       setAvatarScale(1);
@@ -915,6 +951,10 @@ export function setupBroadcastPreview(options: {
   function renderFrame(_time: number, frame?: XRFrame): void {
     const delta = clock.getDelta();
     const now = performance.now();
+    if (!xrSession) {
+      scenery.update(clock.elapsedTime);
+      stage.update(clock.elapsedTime);
+    }
     peers.update();
     // 手に載せたメニューを先に動かしてから、ビームの当たりを調べる
     if (frame && xrSession) {
