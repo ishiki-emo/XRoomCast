@@ -9,7 +9,7 @@ import { setupAvatarConsole } from './avatarConsole';
 import { setupBroadcastPreview, type PreviewHandle, type XrMode } from './broadcastPreview';
 import { withAuth } from '@xroomcast/sync';
 import { createAuth } from './auth';
-import { readConfig, sameOriginWebSocketUrl, type RoomSettings } from './config';
+import { readConfig, sameOriginWebSocketUrl, type RoomSettings, type StageState } from './config';
 import { setupRoomSettings } from './roomSettings';
 import { setupStageConsole } from './stageConsole';
 import { setupViewerVoiceConsole, type ViewerVoiceMessage } from './viewerVoiceConsole';
@@ -1038,7 +1038,10 @@ function setupPreview(): void {
           url?: string;
           settings?: RoomSettings;
         };
-        if (data.type === 'peer' && data.id) preview.applyPeer(data.id, data);
+        if (data.type === 'stage' && (data as { stage?: StageState }).stage) {
+          // ステージ(入室時と、変えたときに届く)。プレビューを視聴ページと同じ見た目にする
+          preview.setStage((data as { stage: StageState }).stage);
+        } else if (data.type === 'peer' && data.id) preview.applyPeer(data.id, data);
         else if (data.type === 'peerLeft' && data.id) preview.removePeer(data.id);
         // 別のコンソールから変更された場合もこちらへ反映される
         else if (data.type === 'settings' && data.settings) {
