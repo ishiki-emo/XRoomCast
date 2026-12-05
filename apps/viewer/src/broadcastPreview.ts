@@ -82,6 +82,9 @@ export interface PreviewHandle {
 
 export type XrMode = 'ar' | 'vr';
 
+/** VRの中でステージを出すか(この端末に覚える。'off' 以外は出す) */
+const VR_STAGE_KEY = 'xroomcast.hmd.vrStage';
+
 export function setupBroadcastPreview(options: {
   canvas: HTMLCanvasElement;
   statusEl: HTMLElement;
@@ -123,14 +126,27 @@ export function setupBroadcastPreview(options: {
   /**
    * 視聴ページと同じ見た目: パステルの空・地面・ライト(scenery)と、配信者が決めたステージ。
    * プレビューは「視聴者に届いている姿」なので、ステージと空・地面の色も同じに出す。
-   * HMDで入っている間は出さない(パススルーは現実、VRは暗い空間とグリッド。ライトだけ残す)
+   * HMDで入っている間は、空・地面は出さない(パススルーは現実、VRは暗い空間とグリッド。ライトだけ残す)。
+   * ステージは **VRのときだけ** 出せる(メニューの「視点」→「ステージ(VR)」。既定は出す)。
+   * VRでは自分の立つワイヤの世界(peerRoot)に重ねて置くので、視聴者から見たのと同じ位置関係になる
    */
   const scenery = setupScenery(scene);
   const stage = createStage();
   scene.add(stage.object);
   let stageState: StageState = { source: 'builtin' };
+  /** VRの中でステージを出すか(この端末に覚える) */
+  let vrStageShown = true;
+  try {
+    vrStageShown = localStorage.getItem(VR_STAGE_KEY) !== 'off';
+  } catch {
+    // 覚えられない環境では既定(出す)
+  }
+  /** VRの中でステージをワイヤの世界に合わせ終えたか(位置合わせの前は出さない) */
+  let stageAligned = false;
   function refreshStage(): void {
-    const wanted = !xrSession && stageState.source !== 'none';
+    const inXr = xrSession !== null;
+    const wanted =
+      stageState.source !== 'none' && (!inXr || (xrMode === 'vr' && vrStageShown && stageAligned));
     stage.setVisible(wanted);
     // ステージを出している間は空の装飾を引っ込める(視聴ページと同じ。二重に飾らない)
     scenery.setDecorationsVisible(stageState.source === 'none');
@@ -284,6 +300,7 @@ export function setupBroadcastPreview(options: {
     ([ar, vr]) => ({ ar, vr }),
   );
   let xrSession: XRSession | null = null;
+  let xrMode: XrMode | null = null;
   refreshStage();
 
   // ---- 空間パネル(HMD中の操作。画面のボタンを押せないため) ----
@@ -405,6 +422,26 @@ export function setupBroadcastPreview(options: {
           } else {
             venueScreen.setShown(value === 'vc-show');
           }
+        },
+      },
+      {
+        // 配信者が決めたステージを、VRの中でも自分の周りに出す(パススルーでは出さない)
+        title: 'ステージ(VR)',
+        tab: '視点',
+        columns: 2,
+        options: [
+          { label: '出す', value: 'stage-show' },
+          { label: '隠す', value: 'stage-hide' },
+        ],
+        initial: vrStageShown ? 'stage-show' : 'stage-hide',
+        onSelect: (value) => {
+          vrStageShown = value === 'stage-show';
+          try {
+            localStorage.setItem(VR_STAGE_KEY, vrStageShown ? 'on' : 'off');
+          } catch {
+            // 覚えられないだけ
+          }
+          refreshStage();
         },
       },
       {
@@ -634,6 +671,7 @@ export function setupBroadcastPreview(options: {
     );
     logStartup('VRのセッション開始');
     xrSession = session;
+    xrMode = mode;
     venueScreen.setXr(true);
     // パススルーでは背景を消して現実を見せる。VRは暗い背景とグリッドにする(空・地面・ステージは出さない)
     scenery.setARMode(true);
@@ -671,6 +709,12 @@ export function setupBroadcastPreview(options: {
       grid.position.set(0, 0, 0);
       grid.quaternion.identity();
       grid.scale.setScalar(1);
+      xrMode = null;
+      stageAligned = false;
+      stage.object.position.set(0, 0, 0);
+      stage.object.quaternion.identity();
+      stage.object.scale.setScalar(1);
+      refreshStage();
       applyViewLayers();
       showMirror(false);
       setStatus('HMD配信を終了しました');
@@ -896,6 +940,14 @@ export function setupBroadcastPreview(options: {
       grid.quaternion.copy(peerRoot.quaternion);
       grid.scale.setScalar(worldScale);
     }
+    // ステージもワイヤの世界に置く(視聴者から見たときと同じ、アバターの立つ場所が中心)
+    stage.object.position.copy(peerRoot.position);
+    stage.object.quaternion.copy(peerRoot.quaternion);
+    stage.object.scale.setScalar(worldScale);
+    if (!stageAligned) {
+      stageAligned = true;
+      refreshStage();
+    }
     showMirror(viewMode === 'first-mirror');
     if (mirror && viewMode === 'first-mirror') {
       // 右前方の床に立てた姿見。ワイヤ座標は「正面=+Z、右=-X」。下端が床から少し浮く高さにし、配信者の方へ向ける
@@ -951,10 +1003,8 @@ export function setupBroadcastPreview(options: {
   function renderFrame(_time: number, frame?: XRFrame): void {
     const delta = clock.getDelta();
     const now = performance.now();
-    if (!xrSession) {
-      scenery.update(clock.elapsedTime);
-      stage.update(clock.elapsedTime);
-    }
+    if (!xrSession) scenery.update(clock.elapsedTime);
+    if (stage.object.visible) stage.update(clock.elapsedTime);
     peers.update();
     // 手に載せたメニューを先に動かしてから、ビームの当たりを調べる
     if (frame && xrSession) {
