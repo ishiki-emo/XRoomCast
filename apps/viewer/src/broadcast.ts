@@ -13,6 +13,7 @@ import { readConfig, sameOriginWebSocketUrl, type RoomSettings } from './config'
 import { setupRoomSettings } from './roomSettings';
 import { setupStageConsole } from './stageConsole';
 import { setupViewerVoiceConsole, type ViewerVoiceMessage } from './viewerVoiceConsole';
+import { VenueCameraReceiver, type VenueCameraSource } from './venueCameraReceiver';
 import { withRoom } from '@xroomcast/sync';
 import { PRESET_EXPRESSIONS, defaultGestureSettings } from './gestureExpressions';
 import { DEFAULT_WRIST_OFFSET, HmdBroadcast, setWristOffset } from './hmdBroadcast';
@@ -227,7 +228,15 @@ function releaseMic(): void {
 
 function startHeartbeat(): void {
   if (heartbeatTimer !== null) window.clearInterval(heartbeatTimer);
-  heartbeatTimer = window.setInterval(() => void register(), HEARTBEAT_MS);
+  // 定期の登録が断られたとき(管理画面からの強制退室など)は、黙らずに状態へ出す
+  heartbeatTimer = window.setInterval(() => {
+    register().catch((error: unknown) =>
+      setStatus(
+        `マイクの登録に失敗: ${error instanceof Error ? error.message : String(error)}`,
+        'error',
+      ),
+    );
+  }, HEARTBEAT_MS);
 }
 
 /** セッションごと破棄する(接続が壊れたときと、タブを閉じるとき) */
@@ -982,6 +991,23 @@ function setupPreview(): void {
   });
   preview.onViewerVoiceMute = (muted) => viewerVoice.setAllMuted(muted);
 
+  // 会場カメラ(管理画面から配信者にだけ届く映像)。このページと、VRの中のパネルに映す
+  const venueStatusEl = document.getElementById('vc-status') as HTMLElement;
+  const venueVideo = document.getElementById('vc-video') as HTMLVideoElement;
+  const venueCamera = new VenueCameraReceiver(config.room, auth);
+  venueCamera.onTrack = (track) => {
+    venueVideo.srcObject = track ? new MediaStream([track]) : null;
+    venueVideo.hidden = !track;
+    if (track) void venueVideo.play().catch(() => {});
+    venueStatusEl.textContent = track ? '会場の映像が届いています' : '送られていません';
+    venueStatusEl.classList.toggle('live', Boolean(track));
+    preview.setVenueCamera(track);
+  };
+  venueCamera.onError = (message) => {
+    venueStatusEl.textContent = `会場の映像を受け取れません: ${message}`;
+    venueStatusEl.classList.remove('live');
+  };
+
   const connect = (): void => {
     const path = withAuth('/api/presence', config.room, auth);
     const ws = new WebSocket(sameOriginWebSocketUrl(path));
@@ -1003,6 +1029,13 @@ function setupPreview(): void {
         else if (data.type === 'settings' && data.settings) {
           roomSettings.apply(data.settings);
           viewerVoice.setRoomVoice(data.settings.voice);
+        } else if (data.type === 'venueCamera') {
+          // 会場カメラの送り元(配信者にだけ届く)。null は止まった
+          const camera = (data as { camera?: VenueCameraSource | null }).camera ?? null;
+          venueCamera.setSource(camera);
+          if (camera) {
+            venueStatusEl.textContent = '会場の映像を受け取っています…';
+          }
         } else if (viewerVoice.handleMessage(data as ViewerVoiceMessage)) {
           // 視聴者の声の一覧・話している表示・退室(配信者にだけ届く)
         }
@@ -1024,6 +1057,8 @@ function setupPreview(): void {
       if (pingTimer !== null) window.clearInterval(pingTimer);
       preview.clearPeers();
       viewerVoice.reset();
+      // 繋がり直すと、いまの会場カメラが届き直す
+      venueCamera.setSource(null);
       window.setTimeout(connect, 5000);
     };
   };

@@ -23,6 +23,7 @@ import { SfuTransport } from '@xroomcast/sync';
 import { SpatialPanel, type PanelSection } from './spatialUI';
 import { XrPanelController } from './xrPanelController';
 import { HandMenu } from './handMenu';
+import { VenueScreen, type VenueScreenSize } from './venueScreen';
 import { MicLipSync } from './micLipSync';
 import { MicHud, HUD_LAYER } from './micHud';
 
@@ -71,6 +72,8 @@ export interface PreviewHandle {
   notifyViewerTalk(): void;
   /** HMD内パネルで「視聴者の声」の鳴らす/全部ミュートを選んだとき */
   onViewerVoiceMute: ((muted: boolean) => void) | null;
+  /** 会場カメラの映像(null は止まった)。VRの中の画面に映す */
+  setVenueCamera(track: MediaStreamTrack | null): void;
 }
 
 export type XrMode = 'ar' | 'vr';
@@ -263,6 +266,10 @@ export function setupBroadcastPreview(options: {
   let xrSession: XRSession | null = null;
 
   // ---- 空間パネル(HMD中の操作。画面のボタンを押せないため) ----
+  // 会場カメラの画面(VRの中だけに出す。venueScreen.ts)
+  const venueScreen = new VenueScreen();
+  scene.add(venueScreen.object);
+
   const handle: PreviewHandle = {
     setAvatarUrl: (url) => void loadAvatar(url),
     applyPeer: (id, state) => peers.apply(id, state),
@@ -296,6 +303,13 @@ export function setupBroadcastPreview(options: {
     },
     notifyViewerTalk: () => pulseLeft(0.25, 40),
     onViewerVoiceMute: null,
+    setVenueCamera: (track) => {
+      venueScreen.setTrack(track);
+      panel.setSectionTitle(
+        venueSection,
+        track ? '会場カメラ' : '会場カメラ(届いていません)',
+      );
+    },
   };
 
   const panelSections: PanelSection[] = [
@@ -337,6 +351,39 @@ export function setupBroadcastPreview(options: {
           applyViewLayers();
           updateXrLayout();
         },
+      },
+      {
+        // 管理画面から届く会場(客席)の映像。お客さんの様子を見ながら演じるため
+        title: '会場カメラ(届いていません)',
+        tab: '視点',
+        columns: 3,
+        options: [
+          { label: '出す', value: 'vc-show' },
+          { label: '隠す', value: 'vc-hide' },
+          { label: '目の前に置く', value: 'vc-place', action: true },
+        ],
+        initial: 'vc-show',
+        onSelect: (value) => {
+          if (value === 'vc-place') {
+            venueScreen.setShown(true);
+            panel.setActive('vc-show');
+            venueScreen.requestPlace();
+          } else {
+            venueScreen.setShown(value === 'vc-show');
+          }
+        },
+      },
+      {
+        title: '会場カメラの大きさ',
+        tab: '視点',
+        columns: 3,
+        options: [
+          { label: '小', value: 'vc-s' },
+          { label: '中', value: 'vc-m' },
+          { label: '大', value: 'vc-l' },
+        ],
+        initial: 'vc-m',
+        onSelect: (value) => venueScreen.setSize(value.slice(3) as VenueScreenSize),
       },
       {
         // VRChat の立ちモード・座りモード。切り替えると位置を合わせ直す
@@ -484,6 +531,7 @@ export function setupBroadcastPreview(options: {
   ];
   const wristSection = panelSections.findIndex((section) => section.title === '手首');
   const viewerVoiceSection = panelSections.findIndex((section) => section.title === '視聴者の声');
+  const venueSection = panelSections.findIndex((section) => section.title.startsWith('会場カメラ('));
   const avatarSection = panelSections.findIndex((section) => section.title === 'アバター');
   const heightSection = panelSections.findIndex((section) => section.title === '身長');
   const eyeSection = panelSections.findIndex((section) => section.title === '目線');
@@ -535,6 +583,7 @@ export function setupBroadcastPreview(options: {
     );
     logStartup('VRのセッション開始');
     xrSession = session;
+    venueScreen.setXr(true);
     // パススルーでは背景を消して現実を見せる。VRは暗い背景とグリッドを残す
     scene.background = mode === 'ar' ? null : backgroundColor;
     grid.visible = mode === 'vr';
@@ -553,6 +602,7 @@ export function setupBroadcastPreview(options: {
     // 合わせ直しはパネルの「位置を合わせ直す」で行う
     session.addEventListener('end', () => {
       xrSession = null;
+      venueScreen.setXr(false);
       broadcast.close();
       panelController.hide();
       handMenu.close();
@@ -855,6 +905,7 @@ export function setupBroadcastPreview(options: {
     }
     panelController.exclude = handMenu.holder;
     panelController.update();
+    venueScreen.update(frame, xrSession ? renderer.xr.getReferenceSpace() : null);
 
     // HMDで入っている間は自分の姿勢を配信する
     if (frame && xrSession && firstXrFrameAt === null) {

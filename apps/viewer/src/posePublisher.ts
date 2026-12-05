@@ -98,7 +98,12 @@ export class PosePublisher {
     this.channel = channel;
 
     await this.register();
-    this.heartbeat = window.setInterval(() => void this.register(), HEARTBEAT_MS);
+    // 定期の登録が断られたとき(管理画面からの強制退室など)は、黙らずに状態へ出す
+    this.heartbeat = window.setInterval(() => {
+      this.register().catch((error: unknown) =>
+        this.onStatus(`配信の登録に失敗: ${error instanceof Error ? error.message : String(error)}`),
+      );
+    }, HEARTBEAT_MS);
     this.startedAt = performance.now();
     this.sequence = 0;
   }

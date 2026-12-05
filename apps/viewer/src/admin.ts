@@ -14,12 +14,21 @@
 import qrcode from 'qrcode-generator';
 import type { RoomSettings, StageState } from './config';
 import { eyejackUrl } from './eyejack';
+import {
+  VENUE_CAMERA_QUALITIES,
+  VenueCameraSender,
+  type VenueCameraState,
+} from './venueCameraSender';
 
 interface RoomStatus {
   room: string;
   viewers?: number;
   consoles?: number;
   publishers?: { pid: string; slot: number; updatedAt: number }[];
+  /** 会場カメラが送られているか */
+  camera?: { updatedAt: number } | null;
+  /** 強制退室させて、再登録を断っている配信者名 */
+  kicked?: { pid: string; slot: number | null; until: number }[];
   settings?: RoomSettings;
   avatars?: Record<string, { key: string; name: string }>;
   stage?: StageState;
@@ -251,6 +260,26 @@ async function renderLinks(room: RoomStatus, panel: HTMLElement): Promise<void> 
   }
 }
 
+/** 配信元の強制退室と、その取り消し */
+async function kickPublisher(room: string, pid: string, undo: boolean): Promise<void> {
+  try {
+    const result = await api<{ left?: number | null }>(
+      `/api/admin/rooms/${undo ? 'unkick' : 'kick'}`,
+      { method: 'POST', body: JSON.stringify({ room, pid }) },
+    );
+    await refresh();
+    setStatus(
+      undo
+        ? `「${pid}」の退室を取り消しました(同じ名前で配信し直せます)`
+        : typeof result.left === 'number'
+          ? `「${pid}」を退室させ、席${result.left}を空けました(10分間は同じ名前で配信できません)`
+          : `「${pid}」は配信していませんでした(10分間は同じ名前で配信できません)`,
+    );
+  } catch (error) {
+    setStatus(String(error instanceof Error ? error.message : error), true);
+  }
+}
+
 async function changeRoom(room: string, action: 'open' | 'close'): Promise<void> {
   try {
     const result = await api<{ reopened?: boolean }>(`/api/admin/rooms/${action}`, {
@@ -291,6 +320,7 @@ function renderRooms(rooms: RoomStatus[]): void {
         : el('span', 'badge', status === 'closed' ? '閉鎖' : '未開設'),
     );
     if (live) head.append(el('span', 'badge live', '● 配信中'));
+    if (room.camera) head.append(el('span', 'badge', '📷 会場カメラ'));
     head.append(el('span', 'badge', `視聴者 ${room.viewers ?? 0}`));
     if (room.consoles) head.append(el('span', 'badge', `配信者コンソール ${room.consoles}`));
     if (room.settings?.chat) head.append(el('span', 'badge chat', 'コメントあり'));
@@ -324,6 +354,28 @@ function renderRooms(rooms: RoomStatus[]): void {
       const metaEl = el('div', 'room-meta');
       for (const line of meta) metaEl.append(el('div', undefined, line));
       card.append(metaEl);
+
+      // 配信元ごとの強制退室。止め忘れた配信元(シミュレーション・ブリッジ)をここで片付ける
+      const seats = el('div', 'row');
+      for (const p of room.publishers ?? []) {
+        const button = el('button', 'danger', `席${p.slot}「${p.pid}」を強制退室`);
+        button.addEventListener('click', () => {
+          const message =
+            `ルーム「${room.room}」の席${p.slot}「${p.pid}」を強制退室させますか？\n\n` +
+            'アバターと声が視聴者の画面から消えます。\n' +
+            '10分間は同じ名前で配信し直せません(止め忘れたブリッジが戻ってこないように)。\n' +
+            '本人が配信を続けているなら、配信者側にはエラーが出ます。';
+          if (confirm(message)) void kickPublisher(room.room, p.pid, false);
+        });
+        seats.append(button);
+      }
+      for (const k of room.kicked ?? []) {
+        const minutes = Math.max(1, Math.ceil((k.until - Date.now()) / 60000));
+        const button = el('button', undefined, `「${k.pid}」の退室を取り消す(あと${minutes}分)`);
+        button.addEventListener('click', () => void kickPublisher(room.room, k.pid, true));
+        seats.append(button);
+      }
+      if (seats.childElementCount > 0) card.append(seats);
     }
 
     const row = el('div', 'row');
@@ -391,6 +443,126 @@ function renderRooms(rooms: RoomStatus[]): void {
     roomsEl.append(card);
   }
 }
+
+// ---- 会場カメラ ----
+// 管理用PCのWebカメラの映像を、選んだルームの配信者にだけ送る(venueCameraSender.ts)
+const cameraStatusEl = document.getElementById('vc-status') as HTMLDivElement;
+const cameraRoomSelect = document.getElementById('vc-room') as HTMLSelectElement;
+const cameraDeviceSelect = document.getElementById('vc-device') as HTMLSelectElement;
+const cameraQualitySelect = document.getElementById('vc-quality') as HTMLSelectElement;
+const cameraOpenButton = document.getElementById('vc-open') as HTMLButtonElement;
+const cameraStartButton = document.getElementById('vc-start') as HTMLButtonElement;
+const cameraStopButton = document.getElementById('vc-stop') as HTMLButtonElement;
+const cameraPreview = document.getElementById('vc-preview') as HTMLVideoElement;
+const cameraSender = new VenueCameraSender(() =>
+  key ? { Authorization: `Bearer ${key}` } : ({} as Record<string, string>),
+);
+let cameraState: VenueCameraState = 'idle';
+/** 直近の状態の補足(一覧の定期更新で描き直しても消えないように覚えておく) */
+let cameraMessage: string | undefined;
+
+const CAMERA_STATE_TEXT: Record<VenueCameraState, string> = {
+  idle: '止まっています',
+  starting: '接続しています…',
+  live: '送っています',
+  error: 'うまく送れていません',
+};
+
+function renderCameraState(): void {
+  const message = cameraMessage;
+  const room = cameraSender.activeRoom;
+  const base = CAMERA_STATE_TEXT[cameraState];
+  cameraStatusEl.textContent =
+    (room && cameraState !== 'idle' ? `ルーム「${room}」の配信者へ: ${base}` : base) +
+    (message ? `(${message})` : '');
+  const sending = cameraState !== 'idle';
+  cameraStartButton.disabled = !cameraSender.previewStream || !cameraRoomSelect.value;
+  cameraStartButton.textContent = sending ? '送り先を切り替える' : '配信者に送る';
+  cameraStopButton.disabled = !sending && !cameraSender.previewStream;
+}
+
+cameraSender.onState = (state, message) => {
+  cameraState = state;
+  cameraMessage = message;
+  renderCameraState();
+};
+
+/** 送り先に選べるのは開設中のルームだけ */
+function refreshCameraRooms(): void {
+  const current = cameraRoomSelect.value || cameraSender.activeRoom || '';
+  const rooms = latestRooms.filter((r) => r.record?.status === 'open').map((r) => r.room);
+  cameraRoomSelect.replaceChildren(
+    ...(rooms.length ? rooms : ['']).map((room) => {
+      const option = el('option', undefined, room || '(開設中のルームがありません)');
+      option.value = room;
+      return option;
+    }),
+  );
+  if (rooms.includes(current)) cameraRoomSelect.value = current;
+  renderCameraState();
+}
+
+/** カメラの一覧。名前はカメラの使用を許可したあとでないと取れない */
+async function refreshCameraDevices(): Promise<void> {
+  const devices = (await navigator.mediaDevices.enumerateDevices()).filter(
+    (d) => d.kind === 'videoinput',
+  );
+  const current = cameraDeviceSelect.value;
+  cameraDeviceSelect.replaceChildren(
+    ...devices.map((d, i) => {
+      const option = el('option', undefined, d.label || `カメラ ${i + 1}`);
+      option.value = d.deviceId;
+      return option;
+    }),
+  );
+  if (devices.some((d) => d.deviceId === current)) cameraDeviceSelect.value = current;
+}
+
+async function openCamera(): Promise<void> {
+  try {
+    const quality =
+      VENUE_CAMERA_QUALITIES[cameraQualitySelect.value as keyof typeof VENUE_CAMERA_QUALITIES] ??
+      VENUE_CAMERA_QUALITIES['720p'];
+    const stream = await cameraSender.openCamera(cameraDeviceSelect.value || null, quality);
+    cameraPreview.srcObject = stream;
+    cameraPreview.hidden = false;
+    await refreshCameraDevices();
+    const track = stream.getVideoTracks()[0];
+    const deviceId = track?.getSettings().deviceId;
+    if (deviceId) cameraDeviceSelect.value = deviceId;
+    renderCameraState();
+  } catch (error) {
+    setStatus(
+      `カメラを開けませんでした: ${error instanceof Error ? error.message : String(error)}`,
+      true,
+    );
+  }
+}
+
+cameraOpenButton.addEventListener('click', () => void openCamera());
+// 送信中にカメラや画質を変えたら、その場で差し替える(配信者側はつなぎ直さない)
+cameraDeviceSelect.addEventListener('change', () => {
+  if (cameraSender.previewStream) void openCamera();
+});
+cameraQualitySelect.addEventListener('change', () => {
+  if (cameraSender.previewStream) void openCamera();
+});
+cameraRoomSelect.addEventListener('change', () => renderCameraState());
+cameraStartButton.addEventListener('click', () => {
+  const room = cameraRoomSelect.value;
+  if (!room) return;
+  void cameraSender.start(room).finally(() => void refresh());
+});
+cameraStopButton.addEventListener('click', () => {
+  void cameraSender.stop().finally(() => {
+    cameraSender.closeCamera();
+    cameraPreview.srcObject = null;
+    cameraPreview.hidden = true;
+    renderCameraState();
+    void refresh();
+  });
+});
+void refreshCameraDevices().catch(() => {});
 
 // ---- 既定のアバター ----
 const defaultCurrentEl = document.getElementById('d-current') as HTMLDivElement;
@@ -518,6 +690,7 @@ async function refresh(): Promise<void> {
     renderPolicy(data.commentsAllowed);
     canIssueLinks = data.canIssueLinks !== false;
     latestRooms = data.rooms;
+    refreshCameraRooms();
     renderRooms(latestRooms);
     const live = latestRooms.filter((r) => (r.publishers?.length ?? 0) > 0).length;
     const opened = latestRooms.filter((r) => r.record?.status === 'open').length;
