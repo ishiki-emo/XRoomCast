@@ -1,13 +1,22 @@
 /**
  * PC配信の中継アプリ(画面つき)。中継の処理は apps/bridge の bridge.ts をそのまま中で動かす。
  *
- * 画面でできること: 配信者URLの貼り付け、状態の表示(VMC の受信・配信・席)、配信の開始と停止、
+ * 画面でできること: 配信者URLの貼り付け、状態の表示(VMC の受信・脚が届いているか・配信・席)、配信の開始と停止、
+ * 体の送り方(上半身だけ/全身)の切り替え、
  * 配信者コンソールを開く(席の名前を入れて開くので、声とアバター設定がこの配信と同じ席になる)。
  * 窓を閉じたら席を空けてから終わる。
  */
 import path from 'node:path';
 import { app, BrowserWindow, ipcMain, shell } from 'electron';
-import { connect, disconnect, getStatus, startBridge, VMC_PORT } from '../../bridge/src/bridge.js';
+import {
+  connect,
+  disconnect,
+  getStatus,
+  legStatusText,
+  setBodyMode,
+  startBridge,
+  VMC_PORT,
+} from '../../bridge/src/bridge.js';
 import { consoleUrl } from '../../bridge/src/console.js';
 import {
   forgetBroadcastUrl,
@@ -55,6 +64,7 @@ function state() {
     settingsError,
     vmcPort: VMC_PORT,
     status: getStatus(),
+    legText: legStatusText(getStatus()),
   };
 }
 
@@ -106,6 +116,9 @@ ipcMain.handle('start', async () => {
   await start();
 });
 ipcMain.handle('stop', () => stop());
+ipcMain.handle('set-body-mode', (_event, mode: unknown) => {
+  setBodyMode(mode === 'full' ? 'full' : 'upper');
+});
 ipcMain.handle('open-console', () => {
   if (settings) void shell.openExternal(consoleUrl(settings));
 });

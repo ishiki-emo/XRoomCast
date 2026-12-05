@@ -26,6 +26,24 @@ const HAND_CHAIN = (side: 'Left' | 'Right') => [
   `${side}Hand`,
 ];
 
+/** 体(腰・胸・ひざ・足首)。胸は上胸まで合成する(無いモデルはスキップされて胸までになる) */
+const HIPS_CHAIN = ['Hips'];
+const CHEST_CHAIN = ['Hips', 'Spine', 'Chest', 'UpperChest'];
+const KNEE_CHAIN = (side: 'Left' | 'Right') => ['Hips', `${side}UpperLeg`, `${side}LowerLeg`];
+const FOOT_CHAIN = (side: 'Left' | 'Right') => [...KNEE_CHAIN(side), `${side}Foot`];
+/** これが全部届いていれば「脚が届いている」とみなす */
+const LEG_BONES = ['Hips', 'LeftUpperLeg', 'LeftLowerLeg', 'LeftFoot', 'RightUpperLeg', 'RightLowerLeg', 'RightFoot'];
+
+/** 体のアバタールート空間での姿勢(Unity系のまま) */
+export interface VmcBody {
+  hips: BonePose;
+  chest: Quat;
+  leftKnee: Vec3;
+  rightKnee: Vec3;
+  leftFoot: BonePose;
+  rightFoot: BonePose;
+}
+
 const FINGERS = ['Thumb', 'Index', 'Middle', 'Ring', 'Little'] as const;
 const FINGER_SEGMENTS = ['Proximal', 'Intermediate', 'Distal'] as const;
 /** 全関節の合計屈曲角がこの値でカール1.0とみなす(ビューア側の展開角に合わせる) */
@@ -67,6 +85,34 @@ export class VmcSkeleton {
 
   handWorld(side: 'Left' | 'Right'): BonePose {
     return this.composeChain(HAND_CHAIN(side));
+  }
+
+  /** 脚のボーン(腰・太もも・すね・足)が届いているか */
+  hasLegs(): boolean {
+    return LEG_BONES.every((name) => this.bones.has(name));
+  }
+
+  /**
+   * 体の姿勢。脚が届いていなければ null。
+   * 回転はFKのワールド回転で、頭・手と同じく「レスト(Tポーズ)のローカル回転が単位」の前提
+   * (VRMのモデルはそうなっている)で、そのまま「レストからの差分」として扱える
+   */
+  bodyWorld(): VmcBody | null {
+    if (!this.hasLegs()) return null;
+    return {
+      hips: this.composeChain(HIPS_CHAIN),
+      chest: this.composeChain(CHEST_CHAIN).rot,
+      leftKnee: this.composeChain(KNEE_CHAIN('Left')).pos,
+      rightKnee: this.composeChain(KNEE_CHAIN('Right')).pos,
+      leftFoot: this.composeChain(FOOT_CHAIN('Left')),
+      rightFoot: this.composeChain(FOOT_CHAIN('Right')),
+    };
+  }
+
+  /** ひざの曲がり具合(度)。すねのローカル回転の角度。届いていなければ null(状態の表示用) */
+  kneeBend(side: 'Left' | 'Right'): number | null {
+    const bone = this.bones.get(`${side}LowerLeg`);
+    return bone ? (quatAngle(bone.rot) * 180) / Math.PI : null;
   }
 
   /**

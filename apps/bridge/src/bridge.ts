@@ -16,6 +16,7 @@ import { isSea } from 'node:sea';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   encodePacket,
+  type BodySection,
   type DictionaryEntry,
   type ExpressionEntry,
   type Packet,
@@ -27,7 +28,7 @@ import { VmcSkeleton } from './skeleton.js';
 import { normalizeBlendName } from './blendNames.js';
 import { startVmcReceiver } from './vmcReceiver.js';
 import { DATA_CHANNEL_NAME, DirectSfuApi, SfuPublisher, WorkerSfuApi } from './sfu.js';
-import type { BridgeSettings } from './settings.js';
+import { savedBodyMode, saveBodyMode, type BodyMode, type BridgeSettings } from './settings.js';
 
 export const VMC_PORT = Number(process.env.VMC_PORT ?? 39539);
 const WS_PORT = Number(process.env.WS_PORT ?? 8080);
@@ -97,7 +98,29 @@ const spikeFilters = {
   head: createSpikeFilter('Head'),
   leftHand: createSpikeFilter('LeftHand'),
   rightHand: createSpikeFilter('RightHand'),
+  hips: createSpikeFilter('Hips'),
+  leftFoot: createSpikeFilter('LeftFoot'),
+  rightFoot: createSpikeFilter('RightFoot'),
 };
+
+/** 体の送り方(startBridge で保存した値を読む) */
+let bodyMode: BodyMode = 'upper';
+
+/** 体の送り方を変えて保存する(次の起動でも同じ) */
+export function setBodyMode(mode: BodyMode): void {
+  if (mode === bodyMode) return;
+  bodyMode = mode;
+  try {
+    saveBodyMode(mode);
+  } catch (error) {
+    console.warn('[設定] 体の送り方を保存できませんでした:', error);
+  }
+  console.log(`[設定] 体の送り方: ${mode === 'full' ? '全身(腰・ひざ・足も送る)' : '上半身だけ'}`);
+}
+
+export function getBodyMode(): BodyMode {
+  return bodyMode;
+}
 
 function dictionaryId(name: string): number {
   let id = dictionary.get(name);
@@ -239,6 +262,13 @@ export interface BridgeStatus {
   room: string | null;
   pid: string | null;
   registrationError: string | null;
+  /** 体の送り方 */
+  bodyMode: BodyMode;
+  /**
+   * 送り元から脚のボーンが届いているか。届いていればひざの曲がり(度)も付ける
+   * (座りポーズなら90°前後、立っていれば0°近く。全身で送るか決める目安)
+   */
+  legs: { left: number; right: number } | null;
 }
 
 export function getStatus(): BridgeStatus {
@@ -251,7 +281,26 @@ export function getStatus(): BridgeStatus {
     room: settings?.room ?? null,
     pid: settings?.pid ?? null,
     registrationError,
+    bodyMode,
+    legs: legStatus(),
   };
+}
+
+function legStatus(): { left: number; right: number } | null {
+  if (!skeleton.hasLegs()) return null;
+  return {
+    left: Math.round(skeleton.kneeBend('Left') ?? 0),
+    right: Math.round(skeleton.kneeBend('Right') ?? 0),
+  };
+}
+
+/** 状態の表示用の一言(コンソールのログと画面で同じ言い方にする) */
+export function legStatusText(status: Pick<BridgeStatus, 'legs' | 'bodyMode'>): string {
+  if (!status.legs) return '脚: 届いていません(上半身だけで動かします)';
+  const knees = `左ひざ ${status.legs.left}° / 右ひざ ${status.legs.right}°`;
+  return status.bodyMode === 'full'
+    ? `脚: 届いています(${knees})。全身で送っています`
+    : `脚: 届いています(${knees})。いまは上半身だけ送っています`;
 }
 
 // ---- HTTP API(ビューア向けSFUプロキシ。App Secretをブラウザに出さない)+ WebSocket配信 ----
@@ -424,6 +473,21 @@ function poseNode(
   return { position: filter(unityToThreePos(world.pos)), rotation: unityToThreeQuat(world.rot) };
 }
 
+/** 全身で送る設定で、脚が届いているときだけ体を作る(無ければ視聴側は頭から腰を推定する) */
+function bodySection(): BodySection | null {
+  if (bodyMode !== 'full') return null;
+  const body = skeleton.bodyWorld();
+  if (!body) return null;
+  return {
+    hips: poseNode(body.hips, spikeFilters.hips),
+    chest: unityToThreeQuat(body.chest),
+    leftFoot: poseNode(body.leftFoot, spikeFilters.leftFoot),
+    rightFoot: poseNode(body.rightFoot, spikeFilters.rightFoot),
+    leftKnee: unityToThreePos(body.leftKnee),
+    rightKnee: unityToThreePos(body.rightKnee),
+  };
+}
+
 function broadcast(bytes: Uint8Array): void {
   for (const client of wss?.clients ?? []) {
     if (client.readyState === WebSocket.OPEN) {
@@ -444,6 +508,7 @@ let started = false;
 export function startBridge(): void {
   if (started) return;
   started = true;
+  bodyMode = savedBodyMode();
 
   startVmcReceiver(VMC_PORT, {
     onBone: (name, pos, rot) => {
@@ -515,6 +580,8 @@ export function startBridge(): void {
         rightHand: poseNode(skeleton.handWorld('Right'), spikeFilters.rightHand),
       },
     };
+    const body = bodySection();
+    if (body) packet.body = body;
 
     tickCount += 1;
     if (tickCount % 2 === 0) {
@@ -541,6 +608,8 @@ export function startBridge(): void {
    * 内容(WS件数・SFU状態)が変わるまで出力を省く
    */
   let lastIdleLine: string | null = null;
+  /** 脚が届いているかの前回の値。変わったときだけログに出す */
+  let legsWerePresent = false;
 
   setInterval(() => {
     receivedPerSecond = stats.received;
@@ -558,6 +627,15 @@ export function startBridge(): void {
       // 無通信に入った1回目、または無通信のまま状態が変わったときだけ出す
       console.log(`${line} (変化があるまで省略します)`);
       lastIdleLine = line;
+    }
+
+    const legsPresent = skeleton.hasLegs();
+    if (legsPresent !== legsWerePresent) {
+      legsWerePresent = legsPresent;
+      console.log(`[bridge] ${legStatusText(getStatus())}`);
+      if (legsPresent && bodyMode === 'upper') {
+        console.log('[bridge] 脚も動かすときは、全身で送る設定にしてください(コンソール版は --full-body を付けて起動)');
+      }
     }
 
     stats.received = 0;
@@ -579,6 +657,6 @@ export function startBridge(): void {
     }
   }, 1000);
 
-  console.log(`[bridge] 起動しました(VMCの受信ポート: ${VMC_PORT})`);
+  console.log(`[bridge] 起動しました(VMCの受信ポート: ${VMC_PORT} / 体の送り方: ${bodyMode === 'full' ? '全身' : '上半身だけ'})`);
   console.log(`[bridge] VSeeFace側: 設定 → OSC/VMCプロトコル → 送信を有効化, ポート${VMC_PORT}`);
 }
