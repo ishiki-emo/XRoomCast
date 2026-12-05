@@ -89,7 +89,19 @@ function currentPid(): string {
   return (pidInput ? sanitizePid(pidInput.value) : null) ?? 'default';
 }
 
-/** 自分のpidの席をサーバーの配信者一覧から引く(配信元が居なければnull) */
+/**
+ * 配信者名をほかの配信元(中継アプリなど)の名前に合わせる。アバター欄で「この席は自分」と
+ * 確かめたときに使い、以後は「自動(自分の席)」がその席に決まる(声もその席へ届く)。
+ * マイク配信中は声の席がずれるので変えない
+ */
+function adoptPublisherName(pid: string): boolean {
+  const next = sanitizePid(pid);
+  if (!pidInput || !next || pidInput.disabled) return false;
+  pidInput.value = next;
+  localStorage.setItem(PID_STORAGE_KEY, next);
+  return true;
+}
+
 /** ルームの配信元(pidと席)の一覧。取れなければnull */
 async function fetchPublishers(): Promise<{ pid: string; slot: number }[] | null> {
   try {
@@ -102,6 +114,7 @@ async function fetchPublishers(): Promise<{ pid: string; slot: number }[] | null
   }
 }
 
+/** 自分のpidの席をサーバーの配信者一覧から引く(配信元が居なければnull) */
 async function fetchOwnSlot(): Promise<number | null> {
   return (await fetchPublishers())?.find((p) => p.pid === currentPid())?.slot ?? null;
 }
@@ -550,7 +563,8 @@ if (!key) {
     auth,
     resolveOwnSlot: fetchOwnSlot,
     resolveVacantSlot: fetchVacantSlot,
-    listLiveSlots: async () => [...new Set((await fetchPublishers())?.map((p) => p.slot) ?? [])].sort((a, b) => a - b),
+    listLivePublishers: async () => (await fetchPublishers()) ?? [],
+    adoptPublisherName,
     onSeatChanged: setMirrorSlot,
   });
   setupStageConsole({ room: config.room, auth });
