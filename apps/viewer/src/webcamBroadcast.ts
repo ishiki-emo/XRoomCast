@@ -17,6 +17,7 @@ import type { AuthProvider, SampledFrame } from '@xroomcast/sync';
 import { ExpressionChannel } from './expressionChannel';
 import { OneEuroFilter } from './oneEuroFilter';
 import { PosePublisher } from './posePublisher';
+import { HAND_LOCK_OPTIONS, lockedHandPose } from './vrGestures';
 import {
   ShapeRecorder,
   loadSettings,
@@ -207,6 +208,11 @@ export class WebcamBroadcast {
 
   setHands(enabled: boolean): void {
     this.updateSettings({ ...this.settings, hands: enabled });
+  }
+
+  /** 手の形を固定する(key は HAND_LOCK_OPTIONS の key、null で追従に戻す) */
+  setHandLock(side: 'left' | 'right', key: string | null): void {
+    this.updateSettings({ ...this.settings, handLock: { ...this.settings.handLock, [side]: key } });
   }
 
   removeTemplate(index: number): void {
@@ -449,6 +455,14 @@ export class WebcamBroadcast {
         const rest = restHand(side, this.head.position.y);
         _v.copy(state.position).lerp(rest.position, HAND_RETURN_RATE);
         _q.copy(state.rotation).slerp(rest.rotation, HAND_RETURN_RATE);
+      }
+      // 手の形を固定しているときは、推定した指の代わりに固定した形を送る
+      // (揺れ取りに通すので、切り替えたときも指はなめらかに寄る)。手を動かさない設定でも効く
+      const locked = HAND_LOCK_OPTIONS.find((option) => option.key === this.settings.handLock[side]);
+      if (locked) {
+        const pose = lockedHandPose(locked.gesture);
+        curls = pose.curls;
+        state.spread = pose.spread;
       }
       // 見えていても見えていなくても揺れ取りに通す(見え隠れの境目で位置が飛ばないように)
       filterVector(state.positionFilter, _v, time, state.position);

@@ -17,7 +17,7 @@ import { VenueCameraReceiver, type VenueCameraSource } from './venueCameraReceiv
 import { withRoom } from '@xroomcast/sync';
 import { PRESET_EXPRESSIONS, defaultGestureSettings } from './gestureExpressions';
 import { DEFAULT_WRIST_OFFSET, HmdBroadcast, setWristOffset } from './hmdBroadcast';
-import { GESTURE_INFO } from './vrGestures';
+import { GESTURE_INFO, HAND_LOCK_OPTIONS } from './vrGestures';
 import { RECORD_SECONDS, WebcamBroadcast } from './webcamBroadcast';
 import type { PeerState } from '@xroomcast/viewer-core';
 
@@ -693,6 +693,10 @@ function setupWebcamSettings(webcam: WebcamBroadcast): { setExpressions(names: s
   const exportButton = document.getElementById('w-export') as HTMLButtonElement;
   const importButton = document.getElementById('w-import') as HTMLButtonElement;
   const importFile = document.getElementById('w-import-file') as HTMLInputElement;
+  const lockSelects = {
+    left: document.getElementById('w-lock-left') as HTMLSelectElement,
+    right: document.getElementById('w-lock-right') as HTMLSelectElement,
+  };
 
   const label = expressionLabel;
   const setExpressions = (names: string[]): void => {
@@ -735,6 +739,8 @@ function setupWebcamSettings(webcam: WebcamBroadcast): { setExpressions(names: s
     const settings = webcam.currentSettings;
     smooth.value = String(settings.smoothing);
     hands.checked = settings.hands;
+    lockSelects.left.value = settings.handLock.left ?? '';
+    lockSelects.right.value = settings.handLock.right ?? '';
     neutralState.textContent = settings.neutral ? '登録済み' : '未登録';
     neutralClear.hidden = !settings.neutral;
     const canRecord = webcam.active && !webcam.isRecording;
@@ -755,6 +761,15 @@ function setupWebcamSettings(webcam: WebcamBroadcast): { setExpressions(names: s
 
   smooth.addEventListener('input', () => webcam.setSmoothing(Number(smooth.value)));
   hands.addEventListener('change', () => webcam.setHands(hands.checked));
+
+  // 手の形の固定(左右)。設定を読み込んだときも render で選択を合わせる
+  for (const [side, select] of Object.entries(lockSelects) as ['left' | 'right', HTMLSelectElement][]) {
+    select.replaceChildren(
+      new Option('追従', ''),
+      ...HAND_LOCK_OPTIONS.map((option) => new Option(option.label, option.key)),
+    );
+    select.addEventListener('change', () => webcam.setHandLock(side, select.value || null));
+  }
 
   /** 数秒の顔を撮る。撮っている間はボタンに残り秒数を出す */
   const record = (button: HTMLButtonElement, targetName: string | null, done: string): void => {
