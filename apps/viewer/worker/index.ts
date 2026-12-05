@@ -1075,6 +1075,10 @@ function avatarStorageKey(slot: number): string {
 const PUBLISHERS_KEY = 'publishers';
 /** KVへ最後に写した中身の指紋と時刻(書き込みを減らすため、DOのストレージに持つ) */
 const KV_SYNC_KEY = 'kvSync';
+/** KVへ最後に写した満員・停止の状態(JSON) */
+const GUARD_COPY_KEY = 'guardCopy';
+/** 運営者のコメント許可(KV)を読み置く時間 */
+const COMMENTS_POLICY_CACHE_MS = 60 * 1000;
 /** 会場カメラ(管理画面から送られている映像)。配信者にだけ知らせる */
 const CAMERA_KEY = 'venueCamera';
 /**
@@ -1277,6 +1281,14 @@ interface ViewerVoiceEntry {
 export class Presence extends DurableObject<Env> {
   /** 視聴者の気配メッセージのレート制限(接続ID → 最終受信時刻) */
   private readonly lastPeerAt = new Map<string, number>();
+  /**
+   * 運営者のコメント許可(KV)の読み置き。settings() は視聴者の気配メッセージ(1人あたり最大で毎秒十数回)
+   * のたびに呼ばれるため、毎回KVを読むと読み取りの無料枠(1日10万回)をすぐ使い切る。
+   * 許可の切り替えが効くまでは最大でこの時間遅れる
+   */
+  private commentsAllowedCache: { value: boolean; at: number } | null = null;
+  /** KVへ写した満員・停止の状態(同じなら書かない。比べるためにKVを読まない) */
+  private lastGuard: string | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -2126,7 +2138,7 @@ export class Presence extends DurableObject<Env> {
    */
   private async settings(): Promise<RoomSettings> {
     // コメントは「運営者が許可している」かつ「配信者がオンにした」ときだけ
-    const allowed = await commentsAllowed(this.env.SFU_STATE);
+    const allowed = await this.commentsAllowedCached();
     const chosen = (await this.ctx.storage.get<boolean>(CHAT_ENABLED_KEY)) === true;
     const operator = { chat: allowed && chosen, commentsAllowed: allowed };
     const stored = await this.ctx.storage.get<RoomSettings & { viewerVoice?: unknown }>(SETTINGS_KEY);
@@ -2142,6 +2154,15 @@ export class Presence extends DurableObject<Env> {
     return legacyPeerMode ? { ...base, peerMode: legacyPeerMode } : base;
   }
 
+  private async commentsAllowedCached(): Promise<boolean> {
+    const now = Date.now();
+    const cached = this.commentsAllowedCache;
+    if (cached && now - cached.at < COMMENTS_POLICY_CACHE_MS) return cached.value;
+    const value = await commentsAllowed(this.env.SFU_STATE);
+    this.commentsAllowedCache = { value, at: now };
+    return value;
+  }
+
   /**
    * 満員かどうかをKVへ写す。Worker本体はここを見てSFUの購読を断る。
    * **切り替わったときだけ書く**(入退室のたびに書くとKVの書き込み上限に当たる)
@@ -2149,22 +2170,20 @@ export class Presence extends DurableObject<Env> {
   private async syncGuard(settings: RoomSettings, closing?: WebSocket): Promise<void> {
     const full = settings.capacity !== null && this.viewerCount(closing) >= settings.capacity;
     const room = (await this.ctx.storage.get<string>(ROOM_NAME_KEY)) ?? DEFAULT_ROOM;
-    const current = await this.env.SFU_STATE.get<RoomGuard>(settingsKey(room), 'json');
-    if (
-      current?.access === settings.access &&
-      Boolean(current?.full) === full &&
-      Boolean(current?.stopped) === settings.stopped
-    ) {
-      return;
+    const next = JSON.stringify({
+      access: settings.access,
+      full,
+      stopped: settings.stopped,
+    } satisfies RoomGuard);
+    // 入退室のたびに呼ばれるので、前に写した値と同じならKVに触らない。
+    // 前の値はメモリ→DOのストレージの順に見る(KVを読むと読み取りの枠を使う)
+    if (this.lastGuard === null) {
+      this.lastGuard = (await this.ctx.storage.get<string>(GUARD_COPY_KEY)) ?? null;
     }
-    await this.env.SFU_STATE.put(
-      settingsKey(room),
-      JSON.stringify({
-        access: settings.access,
-        full,
-        stopped: settings.stopped,
-      } satisfies RoomGuard),
-    );
+    if (this.lastGuard === next) return;
+    await this.env.SFU_STATE.put(settingsKey(room), next);
+    await this.ctx.storage.put(GUARD_COPY_KEY, next);
+    this.lastGuard = next;
   }
 
   /** 設定を更新して保存し、接続中の全員へ配る */
