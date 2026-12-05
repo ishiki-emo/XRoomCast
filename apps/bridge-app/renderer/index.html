@@ -41,6 +41,13 @@
         </div>
       </div>
       <div class="status-row">
+        <span id="legs-dot" class="dot"></span>
+        <div>
+          <div id="legs-title" class="status-title">脚</div>
+          <div id="legs-detail" class="status-detail"></div>
+        </div>
+      </div>
+      <div class="status-row">
         <span id="sfu-dot" class="dot"></span>
         <div>
           <div id="sfu-title" class="status-title">配信</div>
@@ -57,6 +64,20 @@
         マイクとアバターは、ブラウザの配信者コンソールで設定します。ここから開くと、声とアバターがこの配信と同じ席になります。
       </p>
       <button id="change-url" class="link">配信者URLを変える</button>
+    </section>
+
+    <!-- 体の送り方 -->
+    <section class="card">
+      <h2>体の送り方</h2>
+      <div class="row choices">
+        <label><input type="radio" name="body-mode" value="upper" /> 上半身だけ</label>
+        <label><input type="radio" name="body-mode" value="full" /> 全身(腰・ひざ・足も送る)</label>
+      </div>
+      <p class="note">
+        ふだんは「上半身だけ」(腰は頭の動きから推定し、足は床に立たせます)。
+        Webcam Motion Capture の全身・座りポーズなど、送り元が脚まで動かしているときは「全身」にしてください。
+        「脚」の欄でひざの角度が動いていれば、脚が届いています。
+      </p>
     </section>
 
     <details class="card" id="log-card">

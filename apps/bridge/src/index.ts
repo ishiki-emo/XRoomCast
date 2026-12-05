@@ -8,7 +8,7 @@
 import { fileURLToPath } from 'node:url';
 import { isSea } from 'node:sea';
 import { connect, disconnect, startBridge } from './bridge.js';
-import { loadSettings } from './settings.js';
+import { loadSettings, saveBodyMode } from './settings.js';
 import { offerConsole } from './console.js';
 
 // osc-min が古い Buffer() を使っていて、起動のたびに非推奨の警告が出る(動作には関係ない)
@@ -34,6 +34,10 @@ async function exitAfterKey(code: number): Promise<never> {
 }
 
 async function main(): Promise<void> {
+  // 体の送り方: --full-body で全身(腰・ひざ・足も送る)、--upper-body で上半身だけ。指定は保存され、次からも同じ
+  if (process.argv.includes('--full-body')) saveBodyMode('full');
+  else if (process.argv.includes('--upper-body')) saveBodyMode('upper');
+
   // 配信者URLを聞いている間も、VMC の受信は進めておく
   startBridge();
 

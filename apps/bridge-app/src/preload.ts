@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('bridge', {
   forgetUrl: () => ipcRenderer.invoke('forget-url'),
   start: () => ipcRenderer.invoke('start'),
   stop: () => ipcRenderer.invoke('stop'),
+  setBodyMode: (mode: 'upper' | 'full') => ipcRenderer.invoke('set-body-mode', mode),
   openConsole: () => ipcRenderer.invoke('open-console'),
   onState: (callback: (state: unknown) => void) =>
     ipcRenderer.on('state', (_event, state: unknown) => callback(state)),

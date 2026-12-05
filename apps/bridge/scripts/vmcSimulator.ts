@@ -5,6 +5,7 @@
  * 使い方:
  *   npm run sim --workspace apps/bridge            # 両手振り+頭揺れ+表情+指
  *   npm run sim --workspace apps/bridge -- right   # 右手だけ挙げる(§7の鏡像確認用)
+ *   npm run sim --workspace apps/bridge -- sit     # 椅子に座って脚を揺らす(全身で送る設定の確認用)
  * 送信先: VMC_HOST(既定127.0.0.1) : VMC_PORT(既定39539)、60Hz
  */
 import dgram from 'node:dgram';
@@ -17,8 +18,12 @@ const PORT = Number(process.env.VMC_PORT ?? 39539);
  * right: 右手だけ挙げる(§7の鏡像確認用)
  * glitch: waveに加えて約2秒ごとに1フレームだけ腕がでたらめな方向へ跳ぶ
  *         (VSeeFaceのトラッキングスパイク再現。ブリッジのスパイクフィルタ検証用)
+ * sit: waveの腕に加えて、腰を椅子の高さへ下げ、太ももを前へ・すねを下へ向けて座る。
+ *      ひざから下を交互に前後へ揺らす(Webcam Motion Capture の座りポーズの再現)
  */
-const MODE = (process.argv[2] ?? 'wave') as 'wave' | 'right' | 'glitch';
+const MODE = (process.argv[2] ?? 'wave') as 'wave' | 'right' | 'glitch' | 'sit';
+/** 座ったときの腰の高さ(脚の長さ0.85mから、太ももが水平になる高さ) */
+const SIT_HIPS_Y = 0.45;
 
 type V3 = [number, number, number];
 type Q4 = [number, number, number, number];
@@ -59,6 +64,13 @@ const REST_OFFSETS: Record<string, V3> = {
   RightUpperArm: [0.1, 0, 0],
   RightLowerArm: [0.26, 0, 0],
   RightHand: [0.25, 0, 0],
+  // 脚(VSeeFace などは座っていなくても全ボーンを送る。ブリッジは全身で送る設定のときだけ使う)
+  LeftUpperLeg: [-0.08, -0.05, 0],
+  LeftLowerLeg: [0, -0.4, 0],
+  LeftFoot: [0, -0.4, 0],
+  RightUpperLeg: [0.08, -0.05, 0],
+  RightLowerLeg: [0, -0.4, 0],
+  RightFoot: [0, -0.4, 0],
 };
 
 const FINGERS = ['Thumb', 'Index', 'Middle', 'Ring', 'Little'] as const;
@@ -109,7 +121,15 @@ function tick(): void {
   );
 
   // 腕: Unity系で左腕は−X向き。Z軸−90°回転で真上を向く
-  if (MODE === 'wave' || MODE === 'glitch') {
+  if (MODE === 'sit') {
+    // Unity系: X軸まわり −90° で、下向きの太ももが前(+Z)を向く。すねは +90° 戻して下向き
+    for (const [side, phase] of [['Left', 0], ['Right', Math.PI]] as const) {
+      rotations.set(`${side}UpperLeg`, axisAngle([1, 0, 0], -Math.PI / 2));
+      rotations.set(`${side}LowerLeg`, axisAngle([1, 0, 0], Math.PI / 2 - 0.35 * Math.sin(wave + phase)));
+    }
+  }
+
+  if (MODE === 'wave' || MODE === 'glitch' || MODE === 'sit') {
     rotations.set('LeftUpperArm', axisAngle([0, 0, 1], -(Math.PI / 2) + 0.3 * Math.sin(wave)));
     rotations.set('LeftLowerArm', axisAngle([0, 0, 1], -0.3 + 0.25 * Math.sin(wave + 0.5)));
     rotations.set('RightUpperArm', axisAngle([0, 0, 1], Math.PI / 2 - 0.3 * Math.sin(wave + Math.PI)));
@@ -146,7 +166,9 @@ function tick(): void {
   for (const [name, offset] of Object.entries(REST_OFFSETS)) {
     // 体の横揺れ(hipsの平行移動)。ビューア側の足接地固定の確認用
     const pos: V3 =
-      name === 'Hips' ? [offset[0] + 0.03 * Math.sin(sway), offset[1], offset[2]] : offset;
+      name === 'Hips'
+        ? [offset[0] + 0.03 * Math.sin(sway), MODE === 'sit' ? SIT_HIPS_Y : offset[1], offset[2]]
+        : offset;
     messages.push(boneMessage(name, pos, rotations.get(name) ?? ID));
   }
 

@@ -11,6 +11,7 @@ const stopButton = $('stop');
 const consoleButton = $('open-console');
 const changeUrl = $('change-url');
 const logEl = $('log');
+const bodyModeInputs = [...document.querySelectorAll('input[name="body-mode"]')];
 
 /** URL の欄を、変えるために開いているか(保存済みでも出す) */
 let editingUrl = false;
@@ -36,6 +37,22 @@ function render(state) {
     $('vmc-title').textContent = 'VSeeFace などからの受信を待っています';
     $('vmc-detail').textContent = `VSeeFace の設定で「OSC/VMC プロトコル」の送信をオンにしてください(送信先 127.0.0.1、ポート ${state.vmcPort})`;
   }
+
+  // 脚(送り元から脚のボーンが届いているか)
+  if (!status.receiving) {
+    setDot('legs-dot', 'off');
+    $('legs-title').textContent = '脚';
+    $('legs-detail').textContent = '受信を待っています';
+  } else if (!status.legs) {
+    setDot('legs-dot', 'off');
+    $('legs-title').textContent = '脚は届いていません';
+    $('legs-detail').textContent = '上半身だけで動かします(足は床に立たせます)';
+  } else {
+    setDot('legs-dot', status.bodyMode === 'full' ? 'ok' : 'wait');
+    $('legs-title').textContent = status.bodyMode === 'full' ? '脚も送っています' : '脚が届いています(いまは送っていません)';
+    $('legs-detail').textContent = `左ひざ ${status.legs.left}° / 右ひざ ${status.legs.right}°`;
+  }
+  for (const input of bodyModeInputs) input.checked = input.value === status.bodyMode;
 
   // 配信
   if (state.settingsError) {
@@ -123,6 +140,11 @@ changeUrl.addEventListener('click', () => {
 startButton.addEventListener('click', () => run(() => window.bridge.start()));
 stopButton.addEventListener('click', () => run(() => window.bridge.stop()));
 consoleButton.addEventListener('click', () => window.bridge.openConsole());
+for (const input of bodyModeInputs) {
+  input.addEventListener('change', () => {
+    if (input.checked) void window.bridge.setBodyMode(input.value).then(refresh);
+  });
+}
 
 function appendLog(line) {
   const nearBottom = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 8;

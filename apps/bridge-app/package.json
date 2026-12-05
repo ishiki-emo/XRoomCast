@@ -1,7 +1,7 @@
 {
   "name": "@xroomcast/bridge-app",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "XRoomCast PC配信の中継アプリ(画面つき)",
   "main": "dist/main.cjs",
   "scripts": {

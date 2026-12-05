@@ -41,9 +41,16 @@ export interface DirectSettings {
 
 export type BridgeSettings = WorkerSettings | DirectSettings;
 
+/**
+ * 体の送り方。upper: 頭・手だけ(腰は頭から推定し、足は床に固定)。
+ * full: 腰・胸・ひざ・足も送る(Webcam Motion Capture の全身や座りポーズなど、送り元が脚を動かすとき)
+ */
+export type BodyMode = 'upper' | 'full';
+
 interface SavedConfig {
   broadcastUrl?: string;
   pid?: string;
+  bodyMode?: BodyMode;
 }
 
 const ROOM_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -74,6 +81,15 @@ function readSaved(): SavedConfig {
 function writeSaved(config: SavedConfig): void {
   mkdirSync(configDir(), { recursive: true });
   writeFileSync(configFile(), `${JSON.stringify(config, null, 2)}\n`);
+}
+
+/** 保存した体の送り方(既定は上半身だけ) */
+export function savedBodyMode(): BodyMode {
+  return readSaved().bodyMode === 'full' ? 'full' : 'upper';
+}
+
+export function saveBodyMode(mode: BodyMode): void {
+  writeSaved({ ...readSaved(), bodyMode: mode });
 }
 
 /** 保存した配信者URLを消す(--reset。次の起動で聞き直す) */
