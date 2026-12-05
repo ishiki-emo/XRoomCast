@@ -26,6 +26,7 @@ import {
 import { commentsAllowed, handleAdminApi } from './admin';
 import { DEFAULT_ROOM, ROOM_PATTERN, isOpen, readRoom } from './rooms';
 import { MAX_VRM_BYTES, defaultVrmKey, sanitizeVrmName } from './vrmFiles';
+import { vacantAvatarSlots } from './seats';
 
 interface Env extends AuthEnv {
   ASSETS: Fetcher;
@@ -1410,6 +1411,8 @@ export class Presence extends DurableObject<Env> {
       const { slot = 0, ...record } = (await request.json()) as AvatarRecord & { slot?: number };
       await this.ctx.storage.put(avatarStorageKey(slot), record);
       this.broadcastJson({ type: 'avatar', slot, ...record });
+      // 配信が始まらないまま残ったら片付けられるよう、見回りの時刻を合わせ直す
+      if (slot > 0) await this.scheduleExpiryAlarm();
       return new Response(null, { status: 204 });
     }
 
@@ -1859,6 +1862,10 @@ export class Presence extends DurableObject<Env> {
     for (const record of audios.values()) consider(record.updatedAt);
     const publishers = (await this.ctx.storage.get<PublisherEntry[]>(PUBLISHERS_KEY)) ?? [];
     for (const p of publishers) consider(p.updatedAt);
+    // 配信者の居ない席のアバター(決めてから猶予が過ぎたら片付ける)
+    for (const { expiresAt } of await this.vacantAvatars()) {
+      earliest = earliest === null ? expiresAt : Math.min(earliest, expiresAt);
+    }
     // 会場カメラは失効が短い(管理画面を閉じたら、すぐ配信者の画面から消したい)
     const camera = await this.ctx.storage.get<VenueCameraRecord>(CAMERA_KEY);
     if (camera) {
@@ -1866,6 +1873,19 @@ export class Presence extends DurableObject<Env> {
       earliest = earliest === null ? expiry : Math.min(earliest, expiry);
     }
     if (earliest !== null) await this.ctx.storage.setAlarm(earliest);
+  }
+
+  /** 配信者(ポーズ・声)の居ない席に残っているアバター */
+  private async vacantAvatars(now = Date.now()): Promise<{ slot: number; expiresAt: number }[]> {
+    const occupied = new Set<number>();
+    const publishers = (await this.ctx.storage.get<PublisherEntry[]>(PUBLISHERS_KEY)) ?? [];
+    for (const p of publishers) if (now - p.updatedAt <= PUBLISHER_FRESH_MS) occupied.add(p.slot);
+    const audios = await this.ctx.storage.list<AudioPublisherRecord>({ prefix: AUDIO_KEY });
+    for (const [key, record] of audios) {
+      const slot = slotFromStorageKey(key, AUDIO_KEY);
+      if (slot !== null && now - record.updatedAt <= PUBLISHER_FRESH_MS) occupied.add(slot);
+    }
+    return vacantAvatarSlots(await this.avatarEntries(), occupied, PUBLISHER_FRESH_MS);
   }
 
   /** 会場カメラ(失効したものは null) */
@@ -1937,6 +1957,13 @@ export class Presence extends DurableObject<Env> {
         await this.cleanupSeat(gone.slot);
       }
       await this.savePublishers(fresh, true);
+    }
+
+    // 配信者の居ないまま猶予の過ぎたアバター(席1以降)を外す。視聴ページからも消える
+    for (const { slot, expiresAt } of await this.vacantAvatars(now)) {
+      if (expiresAt > now) continue;
+      await this.ctx.storage.delete(avatarStorageKey(slot));
+      this.broadcastJson({ type: 'avatarCleared', slot });
     }
 
     await this.scheduleExpiryAlarm();
