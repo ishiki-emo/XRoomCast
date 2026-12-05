@@ -42,10 +42,21 @@ export function setupAvatarConsole(options: {
    * 一人配信なら配信開始で席0になるので、開始前のアバター設定がそのまま当たる
    */
   resolveVacantSlot?: () => Promise<number | null>;
+  /**
+   * いま配信中の配信元(配信者名と席)の一覧。自分の席が分からないまま操作したとき、どの席か聞くのに使う
+   * (中継アプリなど別のもので配信していて、配信者名がコンソールと合っていないとき)
+   */
+  listLivePublishers?: () => Promise<{ pid: string; slot: number }[]>;
+  /**
+   * コンソールの配信者名をこの配信元の名前に合わせる(以後「自動」でその席に決まる)。
+   * 合わせられないとき(マイク配信中など)は false
+   */
+  adoptPublisherName?: (pid: string) => boolean;
   /** 操作対象の席が変わったとき(鏡のプレビューが追従する)。nullは未確定 */
   onSeatChanged?: (slot: number | null) => void;
 }): void {
-  const { room, auth, resolveOwnSlot, resolveVacantSlot, onSeatChanged } = options;
+  const { room, auth, resolveOwnSlot, resolveVacantSlot, listLivePublishers, adoptPublisherName, onSeatChanged } =
+    options;
 
   const statusEl = document.getElementById('a-status') as HTMLDivElement;
   const fileInput = document.getElementById('a-file') as HTMLInputElement;
@@ -226,21 +237,65 @@ export function setupAvatarConsole(options: {
     }
   }
 
+  /** 直前の seatForAction で席を確かめたか(席を空けるときに確認を二重に出さない) */
+  let seatConfirmed = false;
+
+  /**
+   * 操作する席を決める。「自動」で決まらないとき(席0がほかの配信元で埋まっていて、自分の配信者名の
+   * 配信元が見つからない)は、配信中の席が1つならその席でよいか確かめる。よければコンソールの
+   * 配信者名をその配信元に合わせ、以後は「自動」のまま聞かずにその席に決まるようにする
+   * (中継アプリとコンソールで配信者名がずれていたのが原因なので、ずれ自体を直す)。
+   * 他人の席を黙って差し替えないよう、初回だけは必ず聞く
+   */
+  async function seatForAction(action: string): Promise<number | null> {
+    seatConfirmed = false;
+    let slot = effectiveSlot();
+    if (slot === null) {
+      await resolveAuto();
+      slot = effectiveSlot();
+    }
+    if (slot !== null) return slot;
+    const live = listLivePublishers ? await listLivePublishers() : [];
+    if (live.length === 1) {
+      const { pid, slot: only } = live[0] as { pid: string; slot: number };
+      const ok = window.confirm(
+        '自分の席が分かりません(このコンソールの配信者名で配信しているものが見つかりません)。\n' +
+          `いま配信中なのは席${only}(配信者名「${pid}」)です。席${only}の${action}か?\n\n` +
+          `OKなら、このコンソールの配信者名も「${pid}」に合わせ、次からは聞かずに席${only}にします。\n` +
+          'ほかの人の席なら「キャンセル」を押して、アバター欄の「席」で自分の席を選んでください',
+      );
+      if (!ok) {
+        setStatus('取りやめました。アバター欄の「席」で自分の席を選んでから、もう一度押してください', 'error');
+        return null;
+      }
+      seatConfirmed = true;
+      if (adoptPublisherName?.(pid)) {
+        // 「自動」のまま、その席に決まった状態にする(次の解決でも配信者名で同じ席が引ける)
+        autoSlot = only;
+      } else {
+        // 配信者名を変えられない(マイク配信中など)ときは、席を手動で固定する
+        slotChoice = only;
+        if (slotSelect) slotSelect.value = String(only);
+      }
+      render(lastItems);
+      reportSeat();
+      return only;
+    }
+    setStatus(
+      live.length > 1
+        ? `自分の席が分かりません。いま配信中なのは${[...new Set(live.map((p) => p.slot))].sort((a, b) => a - b).map((s) => `席${s}`).join('・')}です。アバター欄の「席」で自分の席を選んでから、もう一度押してください`
+        : '自分の席が分かりません。アバター欄の「席」で席を選んでから、もう一度押してください',
+      'error',
+    );
+    slotSelect?.focus();
+    return null;
+  }
+
   async function switchTo(vrmKey: string, name: string): Promise<void> {
     setBusy(true);
     try {
-      let slot = effectiveSlot();
-      if (slot === null) {
-        await resolveAuto();
-        slot = effectiveSlot();
-      }
-      if (slot === null) {
-        setStatus(
-          '自分の席が未確定で、席0はほかの配信者が使用中です。ブリッジ/HMD配信を開始するか、席番号を手動で選んでください',
-          'error',
-        );
-        return;
-      }
+      const slot = await seatForAction(`アバターを「${name}」に切り替えます`);
+      if (slot === null) return;
       setStatus(`${seatLabel()}を「${name}」に切り替えています...`);
       await callJson('/api/avatar', {
         method: 'POST',
@@ -345,12 +400,9 @@ export function setupAvatarConsole(options: {
 
   /** 席のアバターを外す(退席の掃除。配信元の居ない席は視聴者からも消える) */
   async function clearSeat(): Promise<void> {
-    const slot = effectiveSlot();
-    if (slot === null) {
-      setStatus('自分の席が見つかりません。席番号を手動で選んでください', 'error');
-      return;
-    }
-    if (!window.confirm(`${seatLabel()}のアバターを外しますか?`)) return;
+    const slot = await seatForAction('アバターを外します');
+    if (slot === null) return;
+    if (!seatConfirmed && !window.confirm(`${seatLabel()}のアバターを外しますか?`)) return;
     setBusy(true);
     try {
       await callJson('/api/avatar', {

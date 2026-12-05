@@ -1284,7 +1284,7 @@ export class Presence extends DurableObject<Env> {
   /**
    * 運営者のコメント許可(KV)の読み置き。settings() は視聴者の気配メッセージ(1人あたり最大で毎秒十数回)
    * のたびに呼ばれるため、毎回KVを読むと読み取りの無料枠(1日10万回)をすぐ使い切る。
-   * 許可の切り替えが効くまでは最大でこの時間遅れる
+   * 管理画面で切り替えたときは /settings-refresh で新しい値に差し替わるので、その場で効く
    */
   private commentsAllowedCache: { value: boolean; at: number } | null = null;
   /** KVへ写した満員・停止の状態(同じなら書かない。比べるためにKVを読まない) */
@@ -1355,8 +1355,15 @@ export class Presence extends DurableObject<Env> {
         stage: await this.stage(),
       });
     }
-    // 運営者がコメント機能の許可を変えたとき。接続中の全員へ設定を配り直す
+    // 運営者がコメント機能の許可を変えたとき。接続中の全員へ設定を配り直す。
+    // 読み置きを新しい値に差し替えてから配る(読み置きのままだと、切り替える前の値を配ってしまい、
+    // 接続中の人には入り直すまで届かない)。値は管理画面のAPIが渡すので、KVは読まない
     if (path === '/settings-refresh') {
+      const body = (await request.json().catch(() => null)) as { commentsAllowed?: unknown } | null;
+      this.commentsAllowedCache =
+        typeof body?.commentsAllowed === 'boolean'
+          ? { value: body.commentsAllowed, at: Date.now() }
+          : null;
       const settings = await this.settings();
       this.broadcastJson({ type: 'settings', settings });
       if (settings.chat) {

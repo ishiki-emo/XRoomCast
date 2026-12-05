@@ -97,6 +97,20 @@ async function knownRooms(env: AdminEnv): Promise<string[]> {
   return [...new Set([DEFAULT_ROOM, ...indexed, ...publishing, ...withFiles])].sort();
 }
 
+/** 軽い取り直しで渡せるルーム数の上限(URLが長くなりすぎないように) */
+const MAX_LISTED_ROOMS = 100;
+
+/**
+ * overview の `rooms=` を読む。無ければ null(一覧し直す)。
+ * 1つでもルーム名として正しくなければ 'invalid'
+ */
+function parseRoomList(raw: string | null): string[] | null | 'invalid' {
+  if (raw === null) return null;
+  const rooms = [...new Set(raw.split(',').filter((room) => room !== ''))];
+  if (rooms.length === 0 || rooms.length > MAX_LISTED_ROOMS) return 'invalid';
+  return rooms.every((room) => ROOM_PATTERN.test(room)) ? rooms.sort() : 'invalid';
+}
+
 /** ルームファイルのキーとして正しいか(rooms/<ルーム>/... 以外は消させない) */
 function isRoomFileKey(key: string): boolean {
   return (
@@ -123,9 +137,18 @@ export async function handleAdminApi(request: Request, env: AdminEnv, url: URL):
     return json(403, { error: 'forbidden(別のサイトからの操作です)' });
   }
 
-  // 全体の状態とルーム一覧
+  /**
+   * 全体の状態とルーム一覧。
+   *
+   * `rooms=a,b,…` を付けると、ルームを一覧し直さずにそのルームの状態だけを返す(軽い取り直し)。
+   * ルームの一覧は KV の list(無料枠は1日1,000回)と R2 の list を使うので、
+   * 管理画面の定期の取り直しではこちらを使い、一覧し直すのは開いたとき・更新ボタン・操作の後だけにする。
+   * 軽い取り直しでは、コメント許可(KV)も読まない(画面は前の値のまま)
+   */
   if (request.method === 'GET' && url.pathname === '/api/admin/overview') {
-    const rooms = await knownRooms(env);
+    const given = parseRoomList(url.searchParams.get('rooms'));
+    if (given === 'invalid') return json(400, { error: 'rooms が不正です' });
+    const rooms = given ?? (await knownRooms(env));
     const statuses = await Promise.all(
       rooms.map(async (room) => {
         try {
@@ -140,7 +163,10 @@ export async function handleAdminApi(request: Request, env: AdminEnv, url: URL):
       }),
     );
     return json(200, {
-      commentsAllowed: await commentsAllowed(env.SFU_STATE),
+      // 軽い取り直しでは読まない(省略したときは画面が前の値を使う)
+      ...(given ? {} : { commentsAllowed: await commentsAllowed(env.SFU_STATE) }),
+      // ルームを一覧し直したか(false なら rooms= で渡したルームだけ)
+      listed: !given,
       // Accessでログインしていればそのメールアドレス(管理者キーで入ったときは無い)
       operator: auth.userId ?? null,
       // ROOM_SECRET が無いと、ルームごとの視聴URL・配信者URLを発行できない
@@ -156,11 +182,15 @@ export async function handleAdminApi(request: Request, env: AdminEnv, url: URL):
     if (body.allowed) await env.SFU_STATE.put(COMMENTS_POLICY_KEY, '1');
     else await env.SFU_STATE.delete(COMMENTS_POLICY_KEY);
     const rooms = await knownRooms(env);
+    // 新しい値をそのまま渡す。DOは読み置きを差し替えてから配り直す
+    // (KVを読み直させると、読み置きの古い値や反映前の値を配ってしまうことがあるため)
+    const refreshBody = JSON.stringify({ commentsAllowed: body.allowed });
     await Promise.all(
       rooms.map((room) =>
         presence(env, room)
           .fetch(`https://presence.internal/settings-refresh?room=${encodeURIComponent(room)}`, {
             method: 'POST',
+            body: refreshBody,
           })
           .catch(() => undefined),
       ),

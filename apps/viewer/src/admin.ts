@@ -43,7 +43,14 @@ interface FileItem {
   uploaded: number;
 }
 
+/**
+ * 状態(配信者・視聴者の数など)の定期の取り直し。ルームの一覧はし直さない(軽い取り直し)。
+ * ルームの一覧し直しは KV の list を使い、無料枠が1日1,000回しかないので、
+ * 開いたとき・更新ボタン・ルームの開設や閉鎖などの操作の後・しばらく裏にあったタブが前に戻ったときだけにする
+ */
 const REFRESH_MS = 15000;
+/** タブが前に戻ったとき、前の一覧し直しからこれだけ経っていれば一覧し直す */
+const RELIST_AFTER_HIDDEN_MS = 5 * 60 * 1000;
 
 const KEY_STORAGE_KEY = 'xroomcast.admin.key';
 
@@ -87,6 +94,8 @@ const openLinks = new Set<string>();
 /** ROOM_SECRET があり、ルームのURLを発行できるか */
 let canIssueLinks = true;
 let latestRooms: RoomStatus[] = [];
+/** 最後にルームを一覧し直した時刻(0 はまだ) */
+let lastListedAt = 0;
 
 function setStatus(text: string, error = false): void {
   statusEl.textContent = text;
@@ -169,7 +178,7 @@ async function renderFiles(room: RoomStatus, list: HTMLUListElement): Promise<vo
           method: 'POST',
           body: JSON.stringify({ key: item.key }),
         })
-          .then(() => refresh())
+          .then(() => refresh({ relist: false }))
           .catch((error: unknown) => {
             remove.disabled = false;
             setStatus(String(error instanceof Error ? error.message : error), true);
@@ -267,7 +276,7 @@ async function kickPublisher(room: string, pid: string, undo: boolean): Promise<
       `/api/admin/rooms/${undo ? 'unkick' : 'kick'}`,
       { method: 'POST', body: JSON.stringify({ room, pid }) },
     );
-    await refresh();
+    await refresh({ relist: false });
     setStatus(
       undo
         ? `「${pid}」の退室を取り消しました(同じ名前で配信し直せます)`
@@ -551,7 +560,7 @@ cameraRoomSelect.addEventListener('change', () => renderCameraState());
 cameraStartButton.addEventListener('click', () => {
   const room = cameraRoomSelect.value;
   if (!room) return;
-  void cameraSender.start(room).finally(() => void refresh());
+  void cameraSender.start(room).finally(() => void refresh({ relist: false }));
 });
 cameraStopButton.addEventListener('click', () => {
   void cameraSender.stop().finally(() => {
@@ -559,7 +568,7 @@ cameraStopButton.addEventListener('click', () => {
     cameraPreview.srcObject = null;
     cameraPreview.hidden = true;
     renderCameraState();
-    void refresh();
+    void refresh({ relist: false });
   });
 });
 void refreshCameraDevices().catch(() => {});
@@ -679,15 +688,25 @@ defaultUploadButton.addEventListener('click', () => {
     });
 });
 
-async function refresh(): Promise<void> {
+/**
+ * 一覧と状態を取り直す。`relist: false` なら、いま並んでいるルームの状態だけを取り直す
+ * (ルームの一覧し直しと、コメント許可の読み直しをしない)。まだ一覧が無ければ一覧し直す
+ */
+async function refresh(options: { relist?: boolean } = {}): Promise<void> {
+  const known = latestRooms.map((r) => r.room);
+  const relist = options.relist !== false || known.length === 0;
+  const path = relist
+    ? '/api/admin/overview'
+    : `/api/admin/overview?rooms=${encodeURIComponent(known.join(','))}`;
   try {
     const data = await api<{
-      commentsAllowed: boolean;
+      commentsAllowed?: boolean;
       operator?: string | null;
       canIssueLinks?: boolean;
       rooms: RoomStatus[];
-    }>('/api/admin/overview');
-    renderPolicy(data.commentsAllowed);
+    }>(path);
+    if (relist) lastListedAt = Date.now();
+    if (typeof data.commentsAllowed === 'boolean') renderPolicy(data.commentsAllowed);
     canIssueLinks = data.canIssueLinks !== false;
     latestRooms = data.rooms;
     refreshCameraRooms();
@@ -745,8 +764,16 @@ newRoomInput.addEventListener('keydown', (event) => {
 // キーが無くても試す(Accessでログインしていれば通る)。断られたら理由がそのまま出る
 void refresh();
 void refreshDefaultAvatar();
+/** ファイル一覧やURLを見ている最中に並びが変わらないよう、開いていないときだけ自動更新する */
+function isBusy(): boolean {
+  return openFiles.size > 0 || openLinks.size > 0 || !qrStage.hidden;
+}
 window.setInterval(() => {
-  // ファイル一覧やURLを見ている最中に並びが変わらないよう、開いていないときだけ自動更新する
-  const busy = openFiles.size > 0 || openLinks.size > 0 || !qrStage.hidden;
-  if (!busy && document.visibilityState === 'visible') void refresh();
+  if (!isBusy() && document.visibilityState === 'visible') void refresh({ relist: false });
 }, REFRESH_MS);
+// しばらく裏にあったタブが前に戻ったら、ルームを一覧し直す(ほかの管理画面で開設されたルームを拾う)。
+// それ以外は定期の取り直しに任せる
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || isBusy()) return;
+  if (Date.now() - lastListedAt >= RELIST_AFTER_HIDDEN_MS) void refresh();
+});
