@@ -92,6 +92,14 @@
         cursor: pointer;
         color: #8ab;
       }
+      #vc-preview {
+        display: block;
+        width: 100%;
+        max-width: 480px;
+        margin: 8px 0;
+        border-radius: 8px;
+        background: #000;
+      }
       .policy {
         font-size: 15px;
         font-weight: bold;
@@ -334,6 +342,33 @@
         ・「配信中」は、15分以内に配信元(ブリッジ/HMD)が登録されている席があるルームです<br />
         ・<strong>使用中のファイルを削除すると、その席のアバターは外れ、ステージは組み込みの装飾に戻ります</strong>。
         削除したファイルは元に戻せません
+      </details>
+
+      <h2>📷 会場カメラ</h2>
+      <div class="policy" id="vc-status">止まっています</div>
+      <div class="row">
+        <select id="vc-room" aria-label="送り先のルーム"></select>
+        <select id="vc-device" aria-label="カメラ"></select>
+        <select id="vc-quality" aria-label="画質">
+          <option value="720p" selected>720p(おすすめ)</option>
+          <option value="480p">480p(軽い)</option>
+          <option value="1080p">1080p(高画質)</option>
+        </select>
+      </div>
+      <div class="row">
+        <button id="vc-open">カメラを開く</button>
+        <button id="vc-start" class="primary" disabled>配信者に送る</button>
+        <button id="vc-stop" class="danger" disabled>止める</button>
+      </div>
+      <video id="vc-preview" muted playsinline autoplay hidden></video>
+      <details class="note">
+        <summary>ⓘ 会場カメラについて</summary>
+        ・管理用PCにつないだWebカメラの映像を、選んだルームの<strong>配信者にだけ</strong>届けます。視聴者には届きません<br />
+        ・配信者コンソールと、Questから配信しているときのVRの中(メニューの「視点」→「会場カメラ」)に映ります<br />
+        ・<strong>映像だけで、音は送りません。</strong>お客さんの声は、お客さんのQuestのマイクから届きます<br />
+        ・録画はしません。会場には「出演者に客席の映像が届いています」と掲示してください<br />
+        ・<strong>このタブを閉じる・PCがスリープすると止まります</strong>(配信者の画面からは2分ほどで消えます)。イベント中はスリープしない設定にしてください<br />
+        ・カメラは、チェキの撮影位置と1on1の席が映る向きに置くのがおすすめです
       </details>
 
       <p class="note" id="app-version"></p>

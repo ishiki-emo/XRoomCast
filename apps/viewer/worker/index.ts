@@ -49,6 +49,16 @@ const DATA_CHANNEL_NAME = 'pose';
  * 名前はサーバーが付けるので、視聴者が自分で選ぶことはない
  */
 const VIEWER_VOICE_PREFIX = 'vv-';
+/**
+ * 会場カメラ(管理用PCのWebカメラ)のトラック名。視聴者の声と同じく、
+ * 購読は**配信者キーを持つ人にしか許さない**。お客さんの顔が映るので、視聴者には流さない
+ */
+const VENUE_CAMERA_PREFIX = 'vc-';
+/**
+ * 会場カメラの生存確認がこの時間途絶えたら止まったとみなす。
+ * 管理画面のタブを閉じた・PCが眠ったときに、配信者の画面に止まった映像を残さないため
+ */
+const CAMERA_FRESH_MS = 2 * 60 * 1000;
 /** ブリッジのハートビート(5分間隔)がこの時間途絶えたらパブリッシャー不在とみなす */
 const PUBLISHER_FRESH_MS = 15 * 60 * 1000;
 
@@ -417,6 +427,80 @@ async function handleViewerVoicePublish(
   return json(200, { sessionId, trackName, sdp: answer.sdp });
 }
 
+/** 会場カメラ(管理画面から送る)。保存はPresence DO、配信者にだけ知らせる */
+interface VenueCameraRecord {
+  sessionId: string;
+  trackName: string;
+  updatedAt: number;
+}
+
+/**
+ * 会場カメラの公開・生存確認・停止。管理画面(管理者の認可)からだけ呼べる。
+ *
+ * - POST /api/sfu/camera/publish?room=   : 映像トラックを公開し、そのルームの配信者へ知らせる
+ * - POST /api/sfu/camera/heartbeat?room= : 公開中であることを伝える(途絶えたら止まったとみなす)
+ * - POST /api/sfu/camera/stop?room=      : 止める
+ *
+ * 映像だけで、音声は載せない(会話の声はお客さんのQuestのマイクから届く)
+ */
+async function handleVenueCameraApi(
+  request: Request,
+  env: Env,
+  url: URL,
+  room: string,
+): Promise<Response> {
+  const admin = await authorize(env, request, url, { scope: 'admin', room: '' });
+  if (!admin.ok) return json(403, { error: 'forbidden(会場カメラは管理画面からだけ送れます)' });
+  // Accessのログインは Cookie でも通るので、よそのサイトから送らせる書き込み(CSRF)を断る
+  if (request.headers.get('Origin') !== url.origin) {
+    return json(403, { error: 'forbidden(別のサイトからの操作です)' });
+  }
+  const stub = env.PRESENCE.get(env.PRESENCE.idFromName(room));
+
+  if (url.pathname === '/api/sfu/camera/stop') {
+    await stub.fetch(`https://presence.internal/camera?room=${encodeURIComponent(room)}`, {
+      method: 'POST',
+      body: JSON.stringify({ camera: null }),
+    });
+    return json(200, { ok: true });
+  }
+
+  if (url.pathname === '/api/sfu/camera/heartbeat') {
+    const body = (await request.json()) as { sessionId?: string };
+    const res = await stub.fetch(
+      `https://presence.internal/camera-heartbeat?room=${encodeURIComponent(room)}`,
+      { method: 'POST', body: JSON.stringify({ sessionId: String(body.sessionId ?? '') }) },
+    );
+    // 404: 失効した・別の管理画面が送り直した。送る側は公開し直す
+    if (!res.ok) return json(404, { error: '会場カメラの登録が見つかりません' });
+    return json(200, { ok: true });
+  }
+
+  // publish
+  if (!isOpen(await readRoom(env.SFU_STATE, room, DEFAULT_ROOM))) {
+    return json(409, { error: `ルーム「${room}」は開設されていません` });
+  }
+  if (!env.CF_REALTIME_APP_ID || !env.CF_REALTIME_APP_SECRET) {
+    return json(503, { error: 'SFU未設定(WorkerにCF_REALTIME_*のsecretを設定してください)' });
+  }
+  const body = (await request.json()) as { sdp?: string; mid?: string };
+  if (!body.sdp || typeof body.mid !== 'string') return json(400, { error: 'sdp / mid がありません' });
+  const trackName = `${VENUE_CAMERA_PREFIX}${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
+  const session = await cfApi(env, '/sessions/new', undefined);
+  const sessionId = String(session.sessionId);
+  const result = await cfApi(env, `/sessions/${sessionId}/tracks/new`, {
+    sessionDescription: { type: 'offer', sdp: String(body.sdp) },
+    tracks: [{ location: 'local', mid: body.mid, trackName }],
+  });
+  const answer = result.sessionDescription as { sdp?: string } | undefined;
+  if (!answer?.sdp) return json(502, { error: 'SFUからanswerが返りませんでした' });
+  await stub.fetch(`https://presence.internal/camera?room=${encodeURIComponent(room)}`, {
+    method: 'POST',
+    body: JSON.stringify({ camera: { sessionId, trackName } }),
+  });
+  return json(200, { sessionId, trackName, sdp: answer.sdp });
+}
+
 async function handleSfuApi(request: Request, env: Env, url: URL): Promise<Response> {
   const sfuConfigured = Boolean(env.CF_REALTIME_APP_ID && env.CF_REALTIME_APP_SECRET);
   const room = normalizeRoom(url.searchParams.get('room'));
@@ -429,7 +513,9 @@ async function handleSfuApi(request: Request, env: Env, url: URL): Promise<Respo
   const publisherEndpoint =
     url.pathname === '/api/sfu/publisher' ||
     url.pathname === '/api/sfu/audio-publisher' ||
-    url.pathname === '/api/sfu/audio-publisher-beacon';
+    url.pathname === '/api/sfu/audio-publisher-beacon' ||
+    // 会場カメラは管理者の認可を自分で行う(管理者は視聴トークンを持たないことがある)
+    url.pathname.startsWith('/api/sfu/camera/');
   const statusEndpoint = url.pathname === '/api/sfu/status';
   if (!publisherEndpoint) {
     if (!(await authorizeViewer(env, request, url, room)).ok) {
@@ -567,6 +653,11 @@ async function handleSfuApi(request: Request, env: Env, url: URL): Promise<Respo
     return json(200, { sessionId: session.sessionId, sdp: desc?.sdp ?? null });
   }
 
+  // 会場カメラ(管理画面から。届け先は配信者だけ)
+  if (request.method === 'POST' && url.pathname.startsWith('/api/sfu/camera/')) {
+    return handleVenueCameraApi(request, env, url, room);
+  }
+
   // 視聴者の声の公開(押している間だけ話す。届け先は配信者だけ)
   if (request.method === 'POST' && url.pathname === '/api/sfu/voice/publish') {
     return handleViewerVoicePublish(request, env, url, room);
@@ -595,6 +686,13 @@ async function handleSfuApi(request: Request, env: Env, url: URL): Promise<Respo
     );
     if (listensToViewer && !(await allows(env, request, url, 'broadcaster', room))) {
       return json(403, { error: 'forbidden(視聴者の声は配信者だけが聞けます)' });
+    }
+    // 会場カメラも同じ。お客さんの顔が映るので、配信者キーが無ければ見られない
+    const watchesVenue = body.tracks.some(
+      (t) => typeof t.trackName === 'string' && t.trackName.startsWith(VENUE_CAMERA_PREFIX),
+    );
+    if (watchesVenue && !(await allows(env, request, url, 'broadcaster', room))) {
+      return json(403, { error: 'forbidden(会場カメラは配信者だけが見られます)' });
     }
     const payload: Record<string, unknown> = { tracks: body.tracks };
     if (body.sessionDescription) payload.sessionDescription = body.sessionDescription;
@@ -952,6 +1050,8 @@ function avatarStorageKey(slot: number): string {
 }
 /** 配信者(パブリッシャー)の席割り当て一覧(Durable Object内) */
 const PUBLISHERS_KEY = 'publishers';
+/** 会場カメラ(管理画面から送られている映像)。配信者にだけ知らせる */
+const CAMERA_KEY = 'venueCamera';
 /** 現在のステージ。アバターと同じ扱い(接続時に配り、変更時に配信する) */
 const STAGE_KEY = 'stage';
 /**
@@ -1181,7 +1281,9 @@ export class Presence extends DurableObject<Env> {
       const publishers = ((await this.ctx.storage.get<PublisherEntry[]>(PUBLISHERS_KEY)) ?? [])
         .filter((p) => now - p.updatedAt <= PUBLISHER_FRESH_MS)
         .map(({ pid, slot, updatedAt }) => ({ pid, slot, updatedAt }));
+      const camera = await this.freshCamera();
       return Response.json({
+        camera: camera ? { updatedAt: camera.updatedAt } : null,
         viewers: sockets.length - broadcasters,
         consoles: broadcasters,
         publishers,
@@ -1394,6 +1496,40 @@ export class Presence extends DurableObject<Env> {
       }
       return Response.json({ ok: true });
     }
+    /** 会場カメラの公開・停止(Worker本体が管理者の認可を済ませたうえで呼ぶ)。配信者にだけ知らせる */
+    if (path === '/camera') {
+      const { camera } = (await request.json()) as {
+        camera?: { sessionId?: string; trackName?: string } | null;
+      };
+      if (camera?.sessionId && camera.trackName?.startsWith(VENUE_CAMERA_PREFIX)) {
+        const record: VenueCameraRecord = {
+          sessionId: camera.sessionId,
+          trackName: camera.trackName,
+          updatedAt: Date.now(),
+        };
+        await this.ctx.storage.put(CAMERA_KEY, record);
+        this.sendToBroadcasters({
+          type: 'venueCamera',
+          camera: { sessionId: record.sessionId, trackName: record.trackName },
+        });
+      } else {
+        await this.clearCamera();
+      }
+      await this.scheduleExpiryAlarm();
+      return new Response(null, { status: 204 });
+    }
+
+    /** 会場カメラの生存確認。いま登録されているものと同じ配信元のときだけ延ばす */
+    if (path === '/camera-heartbeat') {
+      const { sessionId } = (await request.json()) as { sessionId?: string };
+      const current = await this.freshCamera();
+      if (!current || current.sessionId !== sessionId) return new Response('gone', { status: 404 });
+      current.updatedAt = Date.now();
+      await this.ctx.storage.put(CAMERA_KEY, current);
+      await this.scheduleExpiryAlarm();
+      return new Response(null, { status: 204 });
+    }
+
     /**
      * 視聴者の声: 公開したトラックを接続に結び付け、配信者へ知らせる。
      * 同じ接続が公開し直した(マイクを入れ直した等)ときは差し替える
@@ -1470,6 +1606,14 @@ export class Presence extends DurableObject<Env> {
     }
     if (isBroadcaster) {
       pair[1].send(JSON.stringify({ type: 'viewerVoices', voices: this.viewerVoices() }));
+      // 会場カメラ(途中から開いた配信者コンソールにも、送られていれば映す)
+      const camera = await this.freshCamera();
+      pair[1].send(
+        JSON.stringify({
+          type: 'venueCamera',
+          camera: camera ? { sessionId: camera.sessionId, trackName: camera.trackName } : null,
+        }),
+      );
     }
     // 旧クライアント向け(設定メッセージを知らない版でも気配は動く)
     pair[1].send(JSON.stringify({ type: 'peerMode', mode: settings.peerMode }));
@@ -1616,7 +1760,27 @@ export class Presence extends DurableObject<Env> {
     for (const record of audios.values()) consider(record.updatedAt);
     const publishers = (await this.ctx.storage.get<PublisherEntry[]>(PUBLISHERS_KEY)) ?? [];
     for (const p of publishers) consider(p.updatedAt);
+    // 会場カメラは失効が短い(管理画面を閉じたら、すぐ配信者の画面から消したい)
+    const camera = await this.ctx.storage.get<VenueCameraRecord>(CAMERA_KEY);
+    if (camera) {
+      const expiry = camera.updatedAt + CAMERA_FRESH_MS;
+      earliest = earliest === null ? expiry : Math.min(earliest, expiry);
+    }
     if (earliest !== null) await this.ctx.storage.setAlarm(earliest);
+  }
+
+  /** 会場カメラ(失効したものは null) */
+  private async freshCamera(): Promise<VenueCameraRecord | null> {
+    const camera = await this.ctx.storage.get<VenueCameraRecord>(CAMERA_KEY);
+    if (!camera || Date.now() - camera.updatedAt > CAMERA_FRESH_MS) return null;
+    return camera;
+  }
+
+  /** 会場カメラを止めたことにして、配信者へ知らせる */
+  private async clearCamera(): Promise<void> {
+    if ((await this.ctx.storage.get(CAMERA_KEY)) === undefined) return;
+    await this.ctx.storage.delete(CAMERA_KEY);
+    this.sendToBroadcasters({ type: 'venueCamera', camera: null });
   }
 
   /** 保存済みの音声パブリッシャー一覧(席ごと)。失効したものは除く */
@@ -1661,6 +1825,10 @@ export class Presence extends DurableObject<Env> {
       }
     }
     if (audioRemoved) await this.syncAudioKv();
+
+    // 会場カメラの失効(管理画面のタブを閉じた・PCが眠った)
+    const camera = await this.ctx.storage.get<VenueCameraRecord>(CAMERA_KEY);
+    if (camera && now - camera.updatedAt > CAMERA_FRESH_MS) await this.clearCamera();
 
     // 配信者の失効=退席
     const stored = (await this.ctx.storage.get<PublisherEntry[]>(PUBLISHERS_KEY)) ?? [];

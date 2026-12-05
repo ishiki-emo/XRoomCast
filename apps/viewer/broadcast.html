@@ -666,6 +666,26 @@
           transition: none !important;
         }
       }
+      /* 会場カメラ(管理画面から配信者にだけ届く映像) */
+      #vc-status {
+        padding: 10px 16px;
+        border-radius: 20px;
+        background: var(--soft);
+        border: 2px solid var(--line);
+        font-size: 14px;
+        font-weight: 700;
+      }
+      #vc-status.live {
+        border-color: color-mix(in srgb, var(--mint) 60%, transparent);
+        background: color-mix(in srgb, var(--mint) 14%, var(--card));
+      }
+      #vc-video {
+        display: block;
+        width: 100%;
+        margin-top: 10px;
+        border-radius: 12px;
+        background: #000;
+      }
       /* 視聴者の声。話している人は光らせ、色は空間の気配と揃える */
       #vv-status {
         white-space: pre-line;
@@ -777,6 +797,16 @@
             ・「全部ミュート」はこのブラウザに覚えます。一人ずつのミュートは、その人が退室するまで有効です<br />
             ・配信者コンソールを複数開いていると(PCとQuestなど)、どちらでも鳴ります。使わない方は全部ミュートにしてください<br />
             ・受け付け自体を止めるときは「⚙️ ルーム設定」の「視聴者の声」を「止める」にしてください(視聴者の画面から話すボタンが消えます)
+          </details>
+
+          <h2>📷 会場カメラ</h2>
+          <div id="vc-status">送られていません</div>
+          <video id="vc-video" muted playsinline autoplay hidden></video>
+          <details class="note">
+            <summary>ⓘ 会場カメラについて</summary>
+            ・現地イベントで、運営が管理画面から会場(客席)の映像を送ると、ここに映ります。<strong>届くのは配信者だけ</strong>で、視聴者には流れません<br />
+            ・Questから配信しているときは、VRの中にも映ります(メニューの「視点」→「会場カメラ」で出す・隠す・目の前に置き直す・大きさを変える)<br />
+            ・映像だけで、音はありません。お客さんの声は「🎙 視聴者の声」から届きます
           </details>
 
           <h2>👀 プレビューと視聴者</h2>
