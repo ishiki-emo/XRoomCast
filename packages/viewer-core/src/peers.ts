@@ -26,10 +26,20 @@ export interface PeerState {
   r?: PeerNode;
 }
 
-/** 更新が途絶えた視聴者を消すまでの時間 */
-const STALE_MS = 6000;
-/** 位置の追従の速さ(1に近いほど機敏。10Hz受信を滑らかに見せる) */
-const SMOOTH = 0.25;
+/**
+ * 更新が途絶えた視聴者を消すまでの時間。
+ * 送る側は動いていない間は数秒に1回(PEER_KEEPALIVE_MS)しか送らないので、それより十分長くする
+ */
+const STALE_MS = 10000;
+/**
+ * 受信間隔に合わせた補間の長さの範囲。
+ * 送る側は毎秒4回程度なので、前の位置から次の位置まで「届いた間隔」をかけて動かすと
+ * 次の受信とちょうどつながり、カクつかない。止まっていた人が動き出したとき
+ * (前の受信から数秒空く)は上限で切って、もっさりしないようにする
+ */
+const INTERP_MIN_MS = 50;
+const INTERP_MAX_MS = 400;
+const INTERP_DEFAULT_MS = 250;
 
 /** IDから決まる色。同じ人は常に同じ色になる */
 function colorFor(id: string): THREE.Color {
@@ -120,30 +130,50 @@ function buildHead(device: PeerDevice, color: THREE.Color): THREE.Group {
   return buildDesktop(color);
 }
 
-/** 目標値へ滑らかに寄せるノード */
+/**
+ * 受信した姿勢の間を補間して動かすノード。
+ * 新しい値が届いたら「いま表示している姿勢」から「届いた姿勢」へ、前回の受信からの間隔をかけて
+ * 一定の速さで動かす(フレームレートに依存しない)。送信頻度を下げても滑らかに見える
+ */
 class SmoothNode {
   readonly object = new THREE.Group();
+  private readonly fromPosition = new THREE.Vector3();
+  private readonly fromQuaternion = new THREE.Quaternion();
   private readonly targetPosition = new THREE.Vector3();
   private readonly targetQuaternion = new THREE.Quaternion();
   private started = false;
+  private startedAt = 0;
+  private duration = INTERP_DEFAULT_MS;
+  private lastReceivedAt = 0;
 
-  setTarget(node: PeerNode): void {
+  setTarget(node: PeerNode, now: number): void {
     if (node.length < 7) return;
     this.targetPosition.set(node[0]!, node[1]!, node[2]!);
     this.targetQuaternion.set(node[3]!, node[4]!, node[5]!, node[6]!);
-    if (!this.started) {
-      // 最初の1回は補間せずに合わせる(遠くから飛んでくるのを防ぐ)
+    if (!this.started || !this.object.visible) {
+      // 最初の1回(と、手が隠れていた後)は補間せずに合わせる(遠くから飛んでくるのを防ぐ)
       this.started = true;
       this.object.position.copy(this.targetPosition);
       this.object.quaternion.copy(this.targetQuaternion);
+      this.fromPosition.copy(this.targetPosition);
+      this.fromQuaternion.copy(this.targetQuaternion);
+      this.duration = INTERP_DEFAULT_MS;
+    } else {
+      this.fromPosition.copy(this.object.position);
+      this.fromQuaternion.copy(this.object.quaternion);
+      const interval = now - this.lastReceivedAt;
+      this.duration = Math.min(INTERP_MAX_MS, Math.max(INTERP_MIN_MS, interval));
     }
+    this.startedAt = now;
+    this.lastReceivedAt = now;
     this.object.visible = true;
   }
 
-  update(): void {
+  update(now: number): void {
     if (!this.started) return;
-    this.object.position.lerp(this.targetPosition, SMOOTH);
-    this.object.quaternion.slerp(this.targetQuaternion, SMOOTH);
+    const t = Math.min(1, Math.max(0, (now - this.startedAt) / this.duration));
+    this.object.position.lerpVectors(this.fromPosition, this.targetPosition, t);
+    this.object.quaternion.slerpQuaternions(this.fromQuaternion, this.targetQuaternion, t);
   }
 }
 
@@ -189,10 +219,10 @@ class Peer {
       this.head.object.clear();
       this.head.object.add(buildHead(this.device, color));
     }
-    if (state.h) this.head.setTarget(state.h);
-    if (state.l) this.hands[0]!.setTarget(state.l);
+    if (state.h) this.head.setTarget(state.h, now);
+    if (state.l) this.hands[0]!.setTarget(state.l, now);
     else this.hands[0]!.object.visible = false;
-    if (state.r) this.hands[1]!.setTarget(state.r);
+    if (state.r) this.hands[1]!.setTarget(state.r, now);
     else this.hands[1]!.object.visible = false;
   }
 
@@ -200,9 +230,9 @@ class Peer {
     this.talkMark.visible = on;
   }
 
-  update(): void {
-    this.head.update();
-    for (const hand of this.hands) hand.update();
+  update(now: number): void {
+    this.head.update(now);
+    for (const hand of this.hands) hand.update(now);
     if (this.talkMark.visible) {
       this.talkMark.position.copy(this.head.object.position);
       this.talkMark.position.y += TALK_MARK_HEIGHT;
@@ -287,7 +317,7 @@ export class PeerPresence {
         this.peers.delete(id);
         continue;
       }
-      peer.update();
+      peer.update(now);
     }
   }
 }
