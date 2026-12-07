@@ -1061,7 +1061,7 @@ const CHAT_ENABLED_KEY = 'chat-enabled';
 const CHAT_HISTORY_MAX = 50;
 const CHAT_TEXT_MAX = 200;
 const CHAT_MIN_INTERVAL_MS = 1000;
-/** 視聴者の気配(位置)の最短送信間隔。クライアントは10Hz送信なので余裕を持たせる */
+/** 視聴者の気配(位置)の最短送信間隔。クライアントは最大4Hz送信なので余裕を持たせる(旧版は10Hz) */
 const PEER_MIN_INTERVAL_MS = 60;
 /** WebSocketで受け付ける1メッセージの上限(位置データでも数百バイト) */
 const MESSAGE_MAX_BYTES = 2048;
@@ -1270,6 +1270,16 @@ interface ViewerVoiceEntry {
   talking: boolean;
 }
 
+/** DOのストレージに保存しているルーム設定(settings() の材料) */
+interface StoredSettings {
+  /** 配信者がコメントを明示的にオンにしたか(CHAT_ENABLED_KEY) */
+  chosen: boolean;
+  /** 設定本体(SETTINGS_KEY)。まだ保存されていなければ undefined */
+  stored: (RoomSettings & { viewerVoice?: unknown }) | undefined;
+  /** 旧方式の気配の公開範囲(PEER_MODE_KEY)。設定本体が無いときだけ読む */
+  legacyPeerMode: PeerMode | undefined;
+}
+
 /**
  * 同接カウント+匿名コメント用のDurable Object(ルームごとに1インスタンス)。
  * 視聴ページがWebSocketで接続し、
@@ -1289,6 +1299,15 @@ export class Presence extends DurableObject<Env> {
   private commentsAllowedCache: { value: boolean; at: number } | null = null;
   /** KVへ写した満員・停止の状態(同じなら書かない。比べるためにKVを読まない) */
   private lastGuard: string | null = null;
+  /**
+   * ルーム設定のうちDOのストレージに保存している分の読み置き。
+   * settings() は視聴者の気配メッセージのたびに呼ばれるので、毎回ストレージを読むと
+   * 行の読み取りが「視聴者数×送信回数×2行」になる。書き換えは applySettings() だけなので、
+   * そこで捨てて次に読み直す。ハイバネーションから起き直したときは空なので、最初の1回だけ読む
+   */
+  private storedSettingsCache: StoredSettings | null = null;
+  /** 読み込み中に設定が書き換わったら、古い読み込み結果で上書きしないための世代番号 */
+  private storedSettingsVersion = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -2146,9 +2165,8 @@ export class Presence extends DurableObject<Env> {
   private async settings(): Promise<RoomSettings> {
     // コメントは「運営者が許可している」かつ「配信者がオンにした」ときだけ
     const allowed = await this.commentsAllowedCached();
-    const chosen = (await this.ctx.storage.get<boolean>(CHAT_ENABLED_KEY)) === true;
+    const { chosen, stored, legacyPeerMode } = await this.storedSettings();
     const operator = { chat: allowed && chosen, commentsAllowed: allowed };
-    const stored = await this.ctx.storage.get<RoomSettings & { viewerVoice?: unknown }>(SETTINGS_KEY);
     if (stored) {
       // viewerVoice は未実装の頃に置いていた枠(常に false で保存されている)。
       // 意味を持たないので読み捨て、既定(全員話せる)に落とす
@@ -2156,9 +2174,22 @@ export class Presence extends DurableObject<Env> {
       const merged = { ...defaultSettings(this.env), ...rest, ...operator };
       return { ...merged, voice: parseVoiceMode(merged.voice) ?? DEFAULT_VOICE_MODE };
     }
-    const legacyPeerMode = await this.ctx.storage.get<PeerMode>(PEER_MODE_KEY);
     const base = { ...defaultSettings(this.env), ...operator };
     return legacyPeerMode ? { ...base, peerMode: legacyPeerMode } : base;
+  }
+
+  /** 保存済みの設定(メモリにあればそれを返し、なければストレージから読んで置いておく) */
+  private async storedSettings(): Promise<StoredSettings> {
+    if (this.storedSettingsCache) return this.storedSettingsCache;
+    const version = this.storedSettingsVersion;
+    const chosen = (await this.ctx.storage.get<boolean>(CHAT_ENABLED_KEY)) === true;
+    const stored = await this.ctx.storage.get<RoomSettings & { viewerVoice?: unknown }>(SETTINGS_KEY);
+    // 旧方式の気配の公開範囲は、設定本体が無いルームでだけ見る
+    const legacyPeerMode = stored ? undefined : await this.ctx.storage.get<PeerMode>(PEER_MODE_KEY);
+    const loaded: StoredSettings = { chosen, stored, legacyPeerMode };
+    // 読んでいる間に書き換わっていたら、この結果は古いので置かない(次の呼び出しで読み直す)
+    if (version === this.storedSettingsVersion) this.storedSettingsCache = loaded;
+    return loaded;
   }
 
   private async commentsAllowedCached(): Promise<boolean> {
@@ -2199,6 +2230,9 @@ export class Presence extends DurableObject<Env> {
     const settings = mergeSettings(previous, patch);
     await this.ctx.storage.put(SETTINGS_KEY, settings);
     if (typeof patch.chat === 'boolean') await this.ctx.storage.put(CHAT_ENABLED_KEY, settings.chat);
+    // 読み置きを捨てる。次の settings() で保存したての値を読み直す
+    this.storedSettingsVersion += 1;
+    this.storedSettingsCache = null;
     await this.syncGuard(settings);
     this.broadcastJson({ type: 'settings', settings });
     // オンにした瞬間に、接続中の全員へ履歴を配り直す(オフの間は送っていないため)

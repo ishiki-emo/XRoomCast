@@ -1141,11 +1141,16 @@ let admissionToken = '';
 
 /** 気配の公開範囲(サーバーが決める。配信者コンソールから変更できる) */
 let peerMode: 'all' | 'broadcaster' | 'off' = 'all';
+/** 次の位置確認で、動いていなくても送る(新しい人が入ってきたとき・無効から戻ったとき) */
+let forcePeerSend = false;
 /** コメントを受け付けるか(ルーム設定。**既定はオフ**で、配信者がオンにしたときだけ使える) */
 let chatAllowed = false;
 
 function applyPeerMode(mode: string | undefined): void {
-  peerMode = mode === 'broadcaster' || mode === 'off' ? mode : 'all';
+  const next = mode === 'broadcaster' || mode === 'off' ? mode : 'all';
+  // 無効から戻ったら、止まっていてもすぐ位置を送る
+  if (next !== peerMode) forcePeerSend = true;
+  peerMode = next;
   if (peerMode !== 'all') peers.clear(); // 配信者のみ/無効なら他人は見えない
 }
 
@@ -1175,11 +1180,28 @@ function applyRoomSettings(settings: RoomSettings): void {
 }
 
 // ---- 視聴者の気配の送信 ----
-/** 送信レート。動きの少ない対象なので10Hzで足りる */
-const PEER_SEND_INTERVAL_MS = 100;
+/**
+ * 位置を確かめる間隔(毎秒4回)。受け側が届いた間隔で補間するので、これで滑らかに見える。
+ * 部屋サーバー(Durable Object)は受信1件ごとに数えられ、無料枠は1日10万件なので、
+ * 10Hzだった頃の4割に抑えている
+ */
+const PEER_SEND_INTERVAL_MS = 250;
+/**
+ * 動いていない間の生存送信の間隔。止まっているPC視聴者などは、これだけになる。
+ * 受け側はこの2倍以上途絶えたら気配を消す(viewer-core の STALE_MS)
+ */
+const PEER_KEEPALIVE_MS = 4000;
+/** これ以上動いたら送る(位置1cm) */
+const PEER_MOVE_EPSILON_M = 0.01;
+/** これ以上向きが変わったら送る(1°)。クォータニオンの内積で比べる: |dot| < cos(角度/2) */
+const PEER_TURN_DOT = Math.cos(((1 * Math.PI) / 180) / 2);
 /** 送信量を抑えるため小数点以下3桁に丸める(1mm単位) */
 const round3 = (value: number): number => Math.round(value * 1000) / 1000;
 let lastPeerSentAt = 0;
+/** 最後に実際に送った内容と時刻・接続。動いたか・生存送信の時期か・繋ぎ直したかを見る */
+let lastPeerPayload: PresenceMessage | null = null;
+let lastPeerActuallySentAt = 0;
+let lastPeerSocket: WebSocket | null = null;
 
 const _peerPos = new THREE.Vector3();
 const _peerQuat = new THREE.Quaternion();
@@ -1205,9 +1227,35 @@ function toPeerNode(matrixWorld: THREE.Matrix4): number[] {
   ];
 }
 
+/** 2つの姿勢ノードが、送り直すほど離れているか */
+function peerNodeMoved(a: number[] | undefined, b: number[] | undefined): boolean {
+  if (!a || !b) return a !== b;
+  if (a.length < 7 || b.length < 7) return true;
+  const dx = a[0]! - b[0]!;
+  const dy = a[1]! - b[1]!;
+  const dz = a[2]! - b[2]!;
+  if (dx * dx + dy * dy + dz * dz > PEER_MOVE_EPSILON_M * PEER_MOVE_EPSILON_M) return true;
+  const dot = a[3]! * b[3]! + a[4]! * b[4]! + a[5]! * b[5]! + a[6]! * b[6]!;
+  return Math.abs(dot) < PEER_TURN_DOT;
+}
+
+/** 前回送った内容から、送り直すほど変わったか(端末の種類・手の有無も含む) */
+function peerStateChanged(next: PresenceMessage, previous: PresenceMessage): boolean {
+  if (next.device !== previous.device) return true;
+  return (
+    peerNodeMoved(next.h, previous.h) ||
+    peerNodeMoved(next.l, previous.l) ||
+    peerNodeMoved(next.r, previous.r)
+  );
+}
+
 function sendPeerState(): void {
   // 「隠す」を選んでいる間と、ルームが無効設定の間は自分の位置も送らない
-  if (!peers.isEnabled || peerMode === 'off' || presenceWs?.readyState !== WebSocket.OPEN) return;
+  if (!peers.isEnabled || peerMode === 'off' || presenceWs?.readyState !== WebSocket.OPEN) {
+    // 再開したときに、動いていなくてもすぐ1回送るよう忘れておく
+    lastPeerPayload = null;
+    return;
+  }
   roomSpace.updateWorldMatrix(true, false);
 
   const device: PeerDevice = arController.deviceKind;
@@ -1222,7 +1270,22 @@ function sendPeerState(): void {
     if (left) payload.l = toPeerNode(left.matrixWorld);
     if (right) payload.r = toPeerNode(right.matrixWorld);
   }
+
+  // 動いたときだけ送る。止まっている間は数秒に1回の生存送信だけにする
+  // (見ているだけのPC視聴者が、部屋サーバーの件数をほとんど使わなくなる)
+  const now = performance.now();
+  const due =
+    forcePeerSend ||
+    lastPeerPayload === null ||
+    lastPeerSocket !== presenceWs ||
+    now - lastPeerActuallySentAt >= PEER_KEEPALIVE_MS ||
+    peerStateChanged(payload, lastPeerPayload);
+  if (!due) return;
   presenceWs.send(JSON.stringify(payload));
+  lastPeerPayload = payload;
+  lastPeerActuallySentAt = now;
+  lastPeerSocket = presenceWs;
+  forcePeerSend = false;
 }
 
 /** 配信者から指示された最後のアバターURL(席ごと。同じ指示の再ロードを避ける) */
@@ -1328,6 +1391,8 @@ function connectPresence(): void {
     try {
       const data = JSON.parse(String(event.data)) as PresenceMessage;
       if (data.type === 'count' && typeof data.count === 'number') {
+        // 誰かが入ってきたら、止まっていても次の確認で自分の位置を送る(新しい人にすぐ見えるように)
+        if (presenceCount !== null && data.count > presenceCount) forcePeerSend = true;
         presenceCount = data.count;
       } else if (data.type === 'chat' && typeof data.text === 'string' && chatAllowed) {
         appendChat(data.text);
